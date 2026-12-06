@@ -7,6 +7,10 @@ use graph_layouts::geometric::{ClassLens, CoordinationLens, EdgeLengthLens, Lens
 use graph_metrics::{compute_edge_strength, EdgeStrengthKind};
 use std::collections::BTreeMap;
 
+/// Cap on the dense `C × C` class-affinity matrix emitted by `resolve`.
+/// Larger class counts omit the dense matrix to avoid `O(C²)` memory and JSON blowup.
+pub const MAX_AFFINITY_CLASSES: usize = 256;
+
 /// Logarithmic degree bands keep hubs distinct without allocating one class
 /// per exact degree: 0, 1, 2-3, 4-7, 8-15, ...
 fn degree_bucket(degree: usize) -> u32 {
@@ -100,11 +104,20 @@ pub fn resolve(
     attrs.node_class = Some(node_class);
     settings.class_source = ClassSource::Injected;
 
-    settings.class_radius = vec![lens.exclusion_strength / 10.0; num_classes];
-    settings.class_affinity_dim = num_classes as u32;
-    settings.class_affinity = vec![lens.affinity_strength; num_classes * num_classes];
-    for i in 0..num_classes {
-        settings.class_affinity[i * num_classes + i] = 0.0;
+    if num_classes <= MAX_AFFINITY_CLASSES {
+        settings.class_radius = vec![lens.exclusion_strength / 10.0; num_classes];
+        settings.class_affinity_dim = num_classes as u32;
+        settings.class_affinity = vec![lens.affinity_strength; num_classes * num_classes];
+        for i in 0..num_classes {
+            settings.class_affinity[i * num_classes + i] = 0.0;
+        }
+    } else {
+        // Omit dense O(C²) matrix above cap; default_radius preserves exclusion radius.
+        let radius = lens.exclusion_strength / 10.0;
+        settings.default_radius = radius;
+        settings.class_radius = vec![radius; MAX_AFFINITY_CLASSES];
+        settings.class_affinity_dim = 0;
+        settings.class_affinity = Vec::new();
     }
 
     attrs.node_coordination = Some(node_coordination);
@@ -522,5 +535,27 @@ mod tests {
         assert_eq!(settings.default_bond_angle, 120.0);
         assert_eq!(settings.line_tension, 4.0);
         assert_eq!(settings.spont_curvature, 0.5);
+    }
+
+    #[test]
+    fn large_class_count_avoids_quadratic_affinity_matrix_explosion() {
+        let snap = class_snapshot(&[(1, 0, false), (1, 5_000, false)]);
+        let lens = LensConfig {
+            class: ClassLens::Louvain,
+            exclusion_strength: 5.0,
+            affinity_strength: 0.25,
+            ..Default::default()
+        };
+
+        let (settings, attrs) = resolve(&lens, &snap);
+        assert_eq!(attrs.node_class, Some(vec![0, 5_000]));
+        assert_eq!(settings.class_affinity_dim, 0);
+        assert!(settings.class_affinity.is_empty());
+        assert_eq!(settings.class_radius.len(), MAX_AFFINITY_CLASSES);
+        assert_eq!(settings.default_radius, 0.5);
+
+        let json = serde_json::to_value(&settings).expect("serialize settings");
+        assert_eq!(json["class_affinity_dim"], 0);
+        assert_eq!(json["class_affinity"].as_array().map(Vec::len), Some(0));
     }
 }

@@ -405,21 +405,23 @@ enum AlternateSource {
 }
 
 /// One entry in the alternates map: its state plus how recently a request
-/// resolved to it — `last_used` drives idle eviction, `gate` drives the
-/// watcher's periodic rescan. Inert on a `Failed` entry, which has no
-/// watcher.
+/// resolved to it — `last_used_ms` (elapsed ms since host creation) drives idle
+/// eviction under a shared read lock, `gate` drives the watcher's rescan.
 struct AlternateEntry {
     source: AlternateSource,
-    last_used: Instant,
+    last_used_ms: AtomicU64,
     gate: Arc<RescanGate>,
 }
 
-/// Record a request resolving to this entry. Both signals move together: an
-/// entry kept resident by traffic must also keep rescanning, and one that
-/// stops being requested must stop rebuilding before the sweep evicts it.
-/// Inert on `Building`/`Failed` entries, which have no rescan watcher.
-fn mark_entry_used(entry: &mut AlternateEntry, now: Instant) {
-    entry.last_used = now;
+fn elapsed_ms_since(origin: Instant, now: Instant) -> u64 {
+    now.saturating_duration_since(origin)
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+/// Record a request resolving to this entry without requiring a write lock.
+fn mark_entry_used(entry: &AlternateEntry, now_ms: u64) {
+    entry.last_used_ms.store(now_ms, Ordering::Relaxed);
     entry.gate.mark_used();
 }
 
@@ -482,6 +484,8 @@ struct SourceHostInner {
     catalog: ArcSwap<ImporterCatalog>,
     switch: SwitchConfig,
     alternates: RwLock<HashMap<String, AlternateEntry>>,
+    /// Monotonic origin for `AlternateEntry::last_used_ms`.
+    created_at: Instant,
     /// Constructs one alternate's serving state. Deployments use
     /// `default_builder`; tests inject a fake to drive the build state
     /// machine without a real importer.
@@ -519,13 +523,16 @@ struct SourceHostInner {
 /// unit-testable without a real `AppState` or waiting on real timers.
 fn expired_alternate_ids(
     alternates: &HashMap<String, AlternateEntry>,
-    now: Instant,
+    now_ms: u64,
     idle_ttl: Duration,
 ) -> Vec<String> {
+    let ttl_ms = idle_ttl.as_millis().min(u64::MAX as u128) as u64;
     alternates
         .iter()
         .filter(|(_, entry)| !matches!(entry.source, AlternateSource::Building { .. }))
-        .filter(|(_, entry)| now.duration_since(entry.last_used) >= idle_ttl)
+        .filter(|(_, entry)| {
+            now_ms.saturating_sub(entry.last_used_ms.load(Ordering::Relaxed)) >= ttl_ms
+        })
         .map(|(id, _)| id.clone())
         .collect()
 }
@@ -626,6 +633,7 @@ impl SourceHost {
                 default,
                 switch,
                 alternates: RwLock::new(HashMap::new()),
+                created_at: Instant::now(),
                 idle_ttl,
                 eviction_interval,
                 packages_dir,
@@ -682,6 +690,7 @@ impl SourceHost {
                 default,
                 switch,
                 alternates: RwLock::new(HashMap::new()),
+                created_at: Instant::now(),
                 idle_ttl,
                 eviction_interval,
                 packages_dir,
@@ -710,12 +719,24 @@ impl SourceHost {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
+                let now_ms = elapsed_ms_since(inner.created_at, Instant::now());
+                let maybe_expired = {
+                    let alternates = inner
+                        .alternates
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    expired_alternate_ids(&alternates, now_ms, idle_ttl)
+                };
+                if maybe_expired.is_empty() {
+                    continue;
+                }
                 let expired: Vec<(String, Option<tokio::task::JoinHandle<()>>)> = {
                     let mut alternates = inner
                         .alternates
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let expired_ids = expired_alternate_ids(&alternates, Instant::now(), idle_ttl);
+                    let now_ms = elapsed_ms_since(inner.created_at, Instant::now());
+                    let expired_ids = expired_alternate_ids(&alternates, now_ms, idle_ttl);
                     expired_ids
                         .into_iter()
                         .filter_map(|id| {
@@ -930,28 +951,27 @@ impl SourceHost {
         }
     }
 
+    fn now_ms(&self) -> u64 {
+        elapsed_ms_since(self.inner.created_at, Instant::now())
+    }
+
     /// Resolve one runnable alternate to its serving state without ever
-    /// awaiting a build. A map lookup is the only blocking work: a `Serving`
-    /// entry returns its state, a `Building` entry returns
-    /// [`SourceError::Building`] with live status, a `Failed` entry returns
-    /// [`SourceError::BuildFailed`], and a missing entry spawns the build task
-    /// and returns `Building` immediately. The background task swaps the entry
-    /// to `Serving`/`Failed` when it completes (see [`Self::spawn_build`]).
+    /// awaiting a build. Hits take only a shared read lock; the write lock is
+    /// acquired only on cache miss to insert a new `Building` entry.
     fn ensure_serving(&self, selector: &SourceSelector) -> Result<AppState, SourceError> {
         let key = selector.to_string();
+        let now_ms = self.now_ms();
+        {
+            let alternates = self.read_alternates();
+            if let Some(entry) = alternates.get(&key) {
+                mark_entry_used(entry, now_ms);
+                return entry_resolution(&key, entry);
+            }
+        }
         let mut alternates = self.write_alternates();
-        if let Some(entry) = alternates.get_mut(&key) {
-            mark_entry_used(entry, Instant::now());
-            return match &entry.source {
-                AlternateSource::Serving { state, .. } => Ok(state.clone()),
-                AlternateSource::Building {
-                    progress, started, ..
-                } => Err(SourceError::Building(build_status(&key, progress, *started))),
-                AlternateSource::Failed { message, .. } => Err(SourceError::BuildFailed {
-                    source: key.clone(),
-                    error: message.clone(),
-                }),
-            };
+        if let Some(entry) = alternates.get(&key) {
+            mark_entry_used(entry, self.now_ms());
+            return entry_resolution(&key, entry);
         }
         // No entry yet: start the build in the background and report Building.
         let progress = Arc::new(ProgressLog::new());
@@ -974,7 +994,7 @@ impl SourceHost {
                     task,
                     generation,
                 },
-                last_used: Instant::now(),
+                last_used_ms: AtomicU64::new(self.now_ms()),
                 gate,
             },
         );
@@ -1143,7 +1163,7 @@ impl SourceHost {
                             task,
                             generation,
                         },
-                        last_used: Instant::now(),
+                        last_used_ms: AtomicU64::new(self.now_ms()),
                         gate,
                     },
                 );
@@ -1752,6 +1772,7 @@ fn finalize_build(
     if !still_ours {
         return;
     }
+    let now_ms = elapsed_ms_since(inner.created_at, Instant::now());
     match result {
         Ok((state, watcher)) => {
             tracing::info!(source = %source_id, "alternate importer source serving");
@@ -1759,7 +1780,7 @@ fn finalize_build(
                 source_id.to_owned(),
                 AlternateEntry {
                     source: AlternateSource::Serving { state, watcher },
-                    last_used: Instant::now(),
+                    last_used_ms: AtomicU64::new(now_ms),
                     gate,
                 },
             );
@@ -1774,11 +1795,24 @@ fn finalize_build(
                         progress,
                         finished: Instant::now(),
                     },
-                    last_used: Instant::now(),
+                    last_used_ms: AtomicU64::new(now_ms),
                     gate,
                 },
             );
         }
+    }
+}
+
+fn entry_resolution(key: &str, entry: &AlternateEntry) -> Result<AppState, SourceError> {
+    match &entry.source {
+        AlternateSource::Serving { state, .. } => Ok(state.clone()),
+        AlternateSource::Building {
+            progress, started, ..
+        } => Err(SourceError::Building(build_status(key, progress, *started))),
+        AlternateSource::Failed { message, .. } => Err(SourceError::BuildFailed {
+            source: key.to_owned(),
+            error: message.clone(),
+        }),
     }
 }
 
@@ -2057,6 +2091,8 @@ impl FromRequestParts<SourceHost> for DefaultSource {
 mod tests {
     use super::*;
 
+    const TEST_NOW_MS: u64 = 10_000_000;
+
     /// `Failed` entries need no `AppState`, so the idle-detection predicate
     fn entry(idle_for: Duration) -> AlternateEntry {
         AlternateEntry {
@@ -2065,7 +2101,7 @@ mod tests {
                 progress: Arc::new(ProgressLog::new()),
                 finished: Instant::now(),
             },
-            last_used: Instant::now() - idle_for,
+            last_used_ms: AtomicU64::new(TEST_NOW_MS.saturating_sub(idle_for.as_millis() as u64)),
             gate: Arc::new(RescanGate::default()),
         }
     }
@@ -2078,7 +2114,7 @@ mod tests {
         alternates.insert("fresh".to_owned(), entry(Duration::from_secs(1)));
         alternates.insert("at-boundary".to_owned(), entry(ttl));
 
-        let mut expired = expired_alternate_ids(&alternates, Instant::now(), ttl);
+        let mut expired = expired_alternate_ids(&alternates, TEST_NOW_MS, ttl);
         expired.sort();
 
         assert_eq!(
@@ -2095,7 +2131,7 @@ mod tests {
         alternates.insert("fresh-a".to_owned(), entry(Duration::ZERO));
         alternates.insert("fresh-b".to_owned(), entry(Duration::from_secs(59)));
 
-        assert!(expired_alternate_ids(&alternates, Instant::now(), ttl).is_empty());
+        assert!(expired_alternate_ids(&alternates, TEST_NOW_MS, ttl).is_empty());
     }
 
     /// A request between build and the next sweep must observe its own
@@ -2106,12 +2142,12 @@ mod tests {
         let mut alternates = HashMap::new();
         alternates.insert("alt".to_owned(), entry(Duration::from_secs(120)));
 
-        if let Some(entry) = alternates.get_mut("alt") {
-            mark_entry_used(entry, Instant::now());
+        if let Some(entry) = alternates.get("alt") {
+            mark_entry_used(entry, TEST_NOW_MS);
         }
 
         assert!(
-            expired_alternate_ids(&alternates, Instant::now(), Duration::from_secs(60)).is_empty()
+            expired_alternate_ids(&alternates, TEST_NOW_MS, Duration::from_secs(60)).is_empty()
         );
     }
 
@@ -2119,11 +2155,11 @@ mod tests {
     /// otherwise a source under active traffic is never refreshed.
     #[test]
     fn marking_an_entry_used_arms_its_rescan_gate() {
-        let mut entry = entry(Duration::from_secs(120));
+        let entry = entry(Duration::from_secs(120));
         let gate = Arc::clone(&entry.gate);
         assert_eq!(gate.begin_periodic(), crate::watcher::RescanDecision::SkipIdle);
 
-        mark_entry_used(&mut entry, Instant::now());
+        mark_entry_used(&entry, TEST_NOW_MS);
 
         assert_eq!(gate.begin_periodic(), crate::watcher::RescanDecision::Run);
     }
@@ -2629,9 +2665,51 @@ mod tests {
         alternates.insert("building".to_owned(), building);
         alternates.insert("idle".to_owned(), entry(Duration::from_secs(120)));
 
-        let expired = expired_alternate_ids(&alternates, Instant::now(), ttl);
+        let expired = expired_alternate_ids(&alternates, TEST_NOW_MS, ttl);
 
         assert_eq!(expired, vec!["idle".to_owned()]);
+    }
+
+    /// Concurrent `ensure_serving` reads on a serving alternate must not take
+    /// a write lock: holding a shared read guard on `alternates` must not block
+    /// `ensure_serving` from resolving and updating `last_used_ms`.
+    #[tokio::test]
+    async fn ensure_serving_hot_path_does_not_block_on_write_lock() {
+        let default = param_state().await;
+        let host = SourceHost::with_ttl(
+            default.clone(),
+            SwitchConfig::new(Some("*".to_owned()), "x-groups"),
+            None,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let selector = SourceSelector::parse("alt").unwrap();
+        let gate = Arc::new(RescanGate::default());
+        {
+            let mut alternates = host.write_alternates();
+            alternates.insert(
+                "alt".to_owned(),
+                AlternateEntry {
+                    source: AlternateSource::Serving {
+                        state: default.clone(),
+                        watcher: None,
+                    },
+                    last_used_ms: AtomicU64::new(0),
+                    gate: Arc::clone(&gate),
+                },
+            );
+        }
+
+        // Hold a shared read guard while calling `ensure_serving` on another
+        // thread; if `ensure_serving` tried to take `write_alternates()`, this
+        // would deadlock.
+        let _read_guard = host.read_alternates();
+        let host_clone = host.clone();
+        let resolved = std::thread::spawn(move || host_clone.ensure_serving(&selector))
+            .join()
+            .unwrap();
+        assert!(resolved.is_ok(), "serving hit must resolve under shared read lock");
+        assert_eq!(gate.begin_periodic(), crate::watcher::RescanDecision::Run);
     }
 
     /// `"*"` opens runtime switching to every caller; an unset group stays
