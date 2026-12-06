@@ -229,6 +229,30 @@ pub struct NodeRules {
     /// Edges derived from values inside the document.
     #[serde(default)]
     pub edges: Vec<EdgeRule>,
+    /// When set, nodes with the same value at this JSON pointer collapse
+    /// into one canonical node — the one with the smallest local id, so
+    /// canonical choice is deterministic regardless of page order.
+    #[serde(default)]
+    pub collapse_on: Option<CollapseOn>,
+}
+
+/// Configuration for collapsing duplicate node documents by a shared value.
+///
+/// Every document in the collection with the same value at `pointer` becomes
+/// one node. The canonical node is the one with the alphabetically smallest
+/// local id; every edge endpoint pointing at a duplicate is remapped to the
+/// canonical node. Self-loops created by remapping are dropped (per
+/// `EdgeListRules::drop_self_loops`), and identical edges are deduplicated
+/// according to each edge rule's or edge list's `dedupe` setting.
+///
+/// The canonical node records the number of collapsed members in a
+/// `collapsed_count` numeric discovery field, which must be declared in
+/// `[[schema.fields]]` with `field_type = "number"`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollapseOn {
+    /// JSON pointer to the value that determines duplicates.
+    pub pointer: String,
 }
 
 /// How a node's title is derived. Titles must be non-empty, so a fallback is
@@ -513,6 +537,19 @@ pub(crate) fn validate_config(
                         return Err(invalid(format!(
                             "{name} edge {:?} targets {:?}, which is not a node collection",
                             rule.kind, rule.target_collection
+                        )));
+                    }
+                }
+                if let Some(collapse) = &rules.collapse_on {
+                    validate_pointer(
+                        &format!("{name}.collapse_on.pointer"),
+                        &collapse.pointer,
+                    )?;
+                    // The collapsed_count field must be declared so it appears
+                    // in the schema and search index.
+                    if !declared_fields.contains("collapsed_count") {
+                        return Err(invalid(format!(
+                            "{name} declares collapse_on but schema.fields does not include collapsed_count"
                         )));
                     }
                 }

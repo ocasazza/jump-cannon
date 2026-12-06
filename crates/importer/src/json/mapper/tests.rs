@@ -664,3 +664,343 @@ fn duplicate_node_id_in_non_paginated_collection_still_fails() {
         "unexpected error: {message}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// collapse_on tests
+// ---------------------------------------------------------------------------
+
+/// A minimal package with `collapse_on` on the memories collection.
+const COLLAPSE_PACKAGE: &str = r#"
+format_version = 3
+
+[metadata]
+id = "test.collapse"
+name = "Test collapse"
+version = "1.0.0"
+
+[[schema.fields]]
+key = "body"
+field_type = "text"
+required = false
+searchable = true
+boost = 1
+facetable = false
+
+[[schema.fields]]
+key = "collapsed_count"
+field_type = "number"
+required = false
+searchable = true
+facetable = true
+
+[[schema.edge_types]]
+key = "mentions"
+directed = true
+
+[[schema.edge_types]]
+key = "related_to"
+directed = true
+
+[[schema.edge_types]]
+key = "temporal"
+directed = true
+
+[parser]
+engine = "json"
+
+[[parser.variables]]
+name = "bank"
+default = "omp"
+
+[[parser.collections]]
+name = "memories"
+path = "/v1/banks/{bank}/memories"
+paginate = { style = "limit_offset" }
+
+[parser.collections.nodes]
+id_pointer = "/id"
+node_type = "memory"
+
+[parser.collections.nodes.title]
+pointer = "/text"
+fallback_prefix = "memory"
+
+[parser.collections.nodes.collapse_on]
+pointer = "/text"
+
+[[parser.collections.nodes.fields]]
+key = "body"
+pointer = "/text"
+
+[[parser.collections.nodes.edges]]
+kind = "mentions"
+value_pointer = "/entities"
+transform = "split_csv"
+target_collection = "entities"
+match_on = "title"
+
+[[parser.collections]]
+name = "entities"
+path = "/v1/banks/{bank}/entities"
+
+[parser.collections.nodes]
+id_pointer = "/id"
+local_prefix = "entity:"
+node_type = "entity"
+
+[parser.collections.nodes.title]
+pointer = "/name"
+fallback_prefix = "entity"
+
+[[parser.collections]]
+name = "links"
+path = "/v1/banks/{bank}/graph"
+items_pointer = "/edges"
+
+[parser.collections.edges]
+source_pointer = "/data/source"
+target_pointer = "/data/target"
+kind_pointer = "/data/linkType"
+include_kinds = ["temporal", "related_to"]
+endpoints_collection = "memories"
+drop_self_loops = true
+dedupe = "unordered"
+"#;
+
+fn collapse_package() -> ValidatedPackage {
+    ValidatedPackage::from_toml_bytes(COLLAPSE_PACKAGE.as_bytes()).expect("collapse package validates")
+}
+
+fn collapse_mapper() -> ManifestMapper {
+    ManifestMapper::new(
+        collapse_package(),
+        Namespace::new(SOURCE_KIND, "omp").expect("namespace"),
+    )
+}
+
+/// Three memories: u1 and u3 share identical text, u2 is distinct.
+/// All three mention entity "tofu". u1 and u2 also share a link.
+fn collapse_records() -> Vec<DecodedRecord> {
+    vec![
+        record(
+            "memories",
+            json!({"items": [
+                {"id": "u1", "text": "Eat more tofu", "entities": "tofu"},
+                {"id": "u2", "text": "Hydra is alive", "entities": "tofu"},
+                {"id": "u3", "text": "Eat more tofu", "entities": "tofu"}
+            ]}),
+        ),
+        record(
+            "entities",
+            json!({"items": [{"id": "e1", "name": "tofu"}]}),
+        ),
+        record(
+            "links",
+            json!({"edges": [
+                {"data": {"source": "u1", "target": "u2", "linkType": "related_to"}},
+                {"data": {"source": "u2", "target": "u1", "linkType": "related_to"}}
+            ]}),
+        ),
+    ]
+}
+
+#[test]
+fn collapse_on_deduplicates_nodes_by_pointer_value() {
+    let result = collapse_mapper().map(collapse_records()).expect("mapping succeeds");
+    // 2 distinct texts -> 2 memory nodes + 1 entity
+    assert_eq!(result.graph.node_count(), 3);
+    // The canonical node for "Eat more tofu" must be u1 (smallest id).
+    assert!(result.graph.nodes.contains_key(&node_id("u1")));
+    assert!(!result.graph.nodes.contains_key(&node_id("u3")));
+    assert!(result.graph.nodes.contains_key(&node_id("u2")));
+    // collapsed_count on the canonical node.
+    let canonical = &result.graph.nodes[&node_id("u1")];
+    assert_eq!(canonical.meta.frontmatter["collapsed_count"], json!(2));
+    // The singleton node has no collapsed_count.
+    let singleton = &result.graph.nodes[&node_id("u2")];
+    assert!(!singleton.meta.frontmatter.contains_key("collapsed_count"));
+}
+
+#[test]
+fn collapse_on_canonical_choice_is_independent_of_input_order() {
+    // Reverse the order so u3 appears before u1. Canonical must still be u1
+    // because it's the lexicographically smallest node_id.
+    let mut records = collapse_records();
+    records[0] = record(
+        "memories",
+        json!({"items": [
+            {"id": "u3", "text": "Eat more tofu", "entities": "tofu"},
+            {"id": "u1", "text": "Eat more tofu", "entities": "tofu"},
+            {"id": "u2", "text": "Hydra is alive", "entities": "tofu"}
+        ]}),
+    );
+    let result = collapse_mapper().map(records).expect("mapping succeeds");
+    // u1 must still be the survivor despite u3 appearing first.
+    assert!(result.graph.nodes.contains_key(&node_id("u1")));
+    assert!(!result.graph.nodes.contains_key(&node_id("u3")));
+    assert_eq!(
+        result.graph.nodes[&node_id("u1")].meta.frontmatter["collapsed_count"],
+        json!(2)
+    );
+}
+
+#[test]
+fn collapse_on_remaps_node_derived_edges_and_dedupes() {
+    let result = collapse_mapper().map(collapse_records()).expect("mapping succeeds");
+    // u1 (canonical for "Eat more tofu") mentions tofu.
+    // u2 mentions tofu. u3 would have mentioned tofu but was collapsed.
+    // So: u1->entity:e1 and u2->entity:e1. No duplicate edges.
+    let mentions: Vec<_> = result
+        .graph
+        .edges
+        .iter()
+        .filter(|e| e.kind.as_deref() == Some("mentions"))
+        .collect();
+    assert_eq!(mentions.len(), 2, "one mention per surviving node");
+    assert!(has_edge(&result, "u1", "entity:e1"));
+    assert!(has_edge(&result, "u2", "entity:e1"));
+    // Only one mention from the canonical, not two.
+    let u1_mentions: Vec<_> = mentions
+        .iter()
+        .filter(|e| e.source == node_id("u1") && e.target == node_id("entity:e1"))
+        .collect();
+    assert_eq!(u1_mentions.len(), 1, "u3's mention merges into u1's, deduped");
+}
+
+#[test]
+fn collapse_on_remaps_edge_list_endpoints() {
+    let result = collapse_mapper().map(collapse_records()).expect("mapping succeeds");
+    // u1<->u2 edge (doubly reported) survives as one undirected edge between
+    // u1 (canonical for Eat more tofu) and u2.
+    let related: Vec<_> = result
+        .graph
+        .edges
+        .iter()
+        .filter(|e| e.kind.as_deref() == Some("related_to"))
+        .collect();
+    assert_eq!(related.len(), 1, "one unordered deduped edge");
+    // The edge must be between u1 and u2.
+    assert!(
+        (related[0].source == node_id("u1") && related[0].target == node_id("u2"))
+            || (related[0].source == node_id("u2") && related[0].target == node_id("u1")),
+        "edge must connect the two surviving nodes"
+    );
+}
+
+#[test]
+fn collapse_on_drops_self_loop_from_collapsed_endpoints() {
+    // Link between u1 and u3, both with "Eat more tofu", collapses to
+    // canonical u1 -> u1 (self-loop), which must be dropped.
+    let mut records = collapse_records();
+    records[2] = record(
+        "links",
+        json!({"edges": [
+            {"data": {"source": "u1", "target": "u3", "linkType": "related_to"}}
+        ]}),
+    );
+    let result = collapse_mapper().map(records).expect("mapping succeeds");
+    let related: Vec<_> = result
+        .graph
+        .edges
+        .iter()
+        .filter(|e| e.kind.as_deref() == Some("related_to"))
+        .collect();
+    assert!(related.is_empty(), "self-loop from collapse must be dropped");
+}
+
+#[test]
+fn collapse_on_option_absent_unchanged_behavior() {
+    // The existing fixture package has no collapse_on. Behavior must be
+    // identical.
+    let result = mapped();
+    assert_eq!(result.graph.node_count(), 5);
+    assert!(result.graph.nodes.contains_key(&node_id("u1")));
+    assert!(result.graph.nodes.contains_key(&node_id("u2")));
+}
+
+/// Package declaring collapse_on with an invalid pointer.
+const INVALID_COLLAPSE_PACKAGE: &str = r#"
+format_version = 3
+
+[metadata]
+id = "test.bad-collapse"
+name = "Bad collapse"
+version = "1.0.0"
+
+[[schema.fields]]
+key = "collapsed_count"
+field_type = "number"
+required = false
+searchable = true
+facetable = false
+
+[parser]
+engine = "json"
+
+[[parser.variables]]
+name = "bank"
+default = "omp"
+
+[[parser.collections]]
+name = "memories"
+path = "/v1/banks/{bank}/memories"
+
+[parser.collections.nodes]
+id_pointer = "/id"
+node_type = "memory"
+
+[parser.collections.nodes.title]
+pointer = "/text"
+fallback_prefix = "memory"
+
+[parser.collections.nodes.collapse_on]
+pointer = "not-a-pointer"
+"#;
+
+#[test]
+fn collapse_on_invalid_pointer_rejected() {
+    let error = ValidatedPackage::from_toml_bytes(INVALID_COLLAPSE_PACKAGE.as_bytes())
+        .expect_err("invalid pointer must be rejected");
+    let message = error.to_string();
+    assert!(message.contains("JSON pointer"), "{message}");
+}
+
+/// Package declaring collapse_on without collapsed_count in schema.fields.
+const MISSING_FIELD_PACKAGE: &str = r#"
+format_version = 3
+
+[metadata]
+id = "test.no-field"
+name = "No collapsed_count"
+version = "1.0.0"
+
+[parser]
+engine = "json"
+
+[[parser.variables]]
+name = "bank"
+default = "omp"
+
+[[parser.collections]]
+name = "memories"
+path = "/v1/banks/{bank}/memories"
+
+[parser.collections.nodes]
+id_pointer = "/id"
+node_type = "memory"
+
+[parser.collections.nodes.title]
+pointer = "/text"
+fallback_prefix = "memory"
+
+[parser.collections.nodes.collapse_on]
+pointer = "/text"
+"#;
+
+#[test]
+fn collapse_on_without_declared_field_rejected() {
+    let error = ValidatedPackage::from_toml_bytes(MISSING_FIELD_PACKAGE.as_bytes())
+        .expect_err("missing collapsed_count in schema must be rejected");
+    let message = error.to_string();
+    assert!(message.contains("collapsed_count"), "{message}");
+}
