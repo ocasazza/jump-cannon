@@ -30,7 +30,7 @@
 //! the Layout panel owns engine construction).
 #![allow(dead_code)] // preserved API surface from the egui port; not every entry point is wired into the Dioxus UI yet.
 
-use crate::render::camera::Camera;
+use crate::render::camera::{Camera, Projection};
 use crate::render::region_map::{RegionMap, RegionMapConfig, RegionMode};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
@@ -162,20 +162,21 @@ struct EffectsUniform {
     /// set. Distance is scaled by `focus_depth` so band semantics match
     /// the depth-driven path.
     focus_attr_center: f32,
-    _pad_v2: [f32; 2],
+    /// Smooth overview/running LOD alpha multiplier in [0, 1].
+    edge_lod_alpha: f32,
+    /// Deterministic keep probability for overview LOD in [0, 1].
+    edge_lod_keep: f32,
     // --- flags + hover tail (offset 96) ---------------------------------
     /// bit0 DoF · bit1 fog · bit2 clip slab · bit3 attribute focus ·
-    /// bit4 orthographic projection (set per-frame from the camera).
+    /// bit4 orthographic · bit5 focus set active.
     flags: u32,
     /// Instance index of the node currently under the cursor, or
-    /// `u32::MAX` if nothing is hovered. The node fragment shader uses
-    /// this to brighten the fill and paint a white inner rim.
+    /// `u32::MAX` if nothing is hovered.
     hovered_node: u32,
-    /// Edge index (vid / 6) of the edge under the cursor when no node is
-    /// hovered, or `u32::MAX` if no edge is hovered. The edge fragment
-    /// shader brightens this edge and forces alpha to 1.0.
+    /// Edge index of the edge under the cursor, or `u32::MAX`.
     hovered_edge: u32,
-    _pad_hover: u32,
+    /// Max target edges per hub at current zoom (0 = disabled).
+    edge_hub_budget: f32,
 }
 
 /// `EffectsUniform.flags` bits. Keep in sync with the `FLAG_*` consts in
@@ -185,6 +186,83 @@ pub(crate) const FLAG_FOG: u32 = 1 << 1;
 pub(crate) const FLAG_CLIP: u32 = 1 << 2;
 pub(crate) const FLAG_ATTR: u32 = 1 << 3;
 pub(crate) const FLAG_ORTHO: u32 = 1 << 4;
+pub(crate) const FLAG_FOCUS_ACTIVE: u32 = 1 << 5;
+
+const EDGE_LOD_MIN_EDGES: u32 = 50_000;
+const EDGE_LOD_ZOOM_NEAR: f32 = 0.25;
+const EDGE_LOD_ZOOM_OVERVIEW: f32 = 0.70;
+const ACTIVE_OVERVIEW_EDGE_BUDGET: f32 = 25_000.0;
+const PAUSED_OVERVIEW_EDGE_BUDGET: f32 = 150_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EdgeLodParams {
+    alpha: f32,
+    keep: f32,
+    hub_budget: f32,
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn compute_edge_lod(n_edges: u32, zoom_ratio: f32, layout_active: bool) -> EdgeLodParams {
+    if n_edges < EDGE_LOD_MIN_EDGES {
+        return EdgeLodParams {
+            alpha: 1.0,
+            keep: 1.0,
+            hub_budget: 0.0,
+        };
+    }
+    let t = smoothstep(EDGE_LOD_ZOOM_NEAR, EDGE_LOD_ZOOM_OVERVIEW, zoom_ratio);
+    let edges_f = n_edges as f32;
+    if layout_active {
+        let keep_overview = (ACTIVE_OVERVIEW_EDGE_BUDGET / edges_f).clamp(0.05, 1.0);
+        EdgeLodParams {
+            alpha: 1.0 + (0.45 - 1.0) * t,
+            keep: 1.0 + (keep_overview - 1.0) * t,
+            hub_budget: if t > 0.01 { 256.0 + (24.0 - 256.0) * t } else { 0.0 },
+        }
+    } else {
+        let keep_overview = (PAUSED_OVERVIEW_EDGE_BUDGET / edges_f).clamp(0.25, 1.0);
+        EdgeLodParams {
+            alpha: 1.0,
+            keep: 1.0 + (keep_overview - 1.0) * t,
+            hub_budget: if t > 0.01 { 512.0 + (64.0 - 512.0) * t } else { 0.0 },
+        }
+    }
+}
+
+fn compute_node_degrees(n_nodes: usize, edges: &[u32]) -> Vec<u32> {
+    let mut degrees = vec![0u32; n_nodes.max(1)];
+    for chunk in edges.chunks_exact(2) {
+        if let Some(d) = degrees.get_mut(chunk[0] as usize) {
+            *d = d.saturating_add(1);
+        }
+        if let Some(d) = degrees.get_mut(chunk[1] as usize) {
+            *d = d.saturating_add(1);
+        }
+    }
+    degrees
+}
+
+fn compute_bounds(positions_cpu: &[f32]) -> Option<(Vec3, Vec3)> {
+    if positions_cpu.is_empty() {
+        return None;
+    }
+    let mut mn = Vec3::splat(f32::INFINITY);
+    let mut mx = Vec3::splat(f32::NEG_INFINITY);
+    for chunk in positions_cpu.chunks_exact(3) {
+        let p = Vec3::new(chunk[0], chunk[1], chunk[2]);
+        mn = mn.min(p);
+        mx = mx.max(p);
+    }
+    if mn.is_finite() && mx.is_finite() {
+        Some((mn, mx))
+    } else {
+        None
+    }
+}
 
 impl Default for EffectsUniform {
     fn default() -> Self {
@@ -215,11 +293,12 @@ impl Default for EffectsUniform {
             clip_near: 1.0,
             clip_far: 50_000.0,
             focus_attr_center: 0.5,
-            _pad_v2: [0.0; 2],
+            edge_lod_alpha: 1.0,
+            edge_lod_keep: 1.0,
             flags: 0,
             hovered_node: u32::MAX,
             hovered_edge: u32::MAX,
-            _pad_hover: 0,
+            edge_hub_budget: 0.0,
         }
     }
 }
@@ -264,6 +343,8 @@ struct Buffers {
     sizes: wgpu::Buffer,
     #[allow(dead_code)]
     edges: wgpu::Buffer,
+    #[allow(dead_code)]
+    node_degrees: wgpu::Buffer,
     /// Per-edge RGBA buffer (length n_edges*4 floats). Sampled in
     /// `edge.wgsl` and multiplied into the final fragment color.
     /// All-1.0 when no per-edge tinting so the uniform `edge_color`
@@ -323,6 +404,7 @@ struct Buffers {
     /// a fresh `copy_buffer_to_buffer` when
     /// `positions_frame_idx - last_positions_copy_frame >= POSITIONS_READBACK_PERIOD`.
     last_positions_copy_frame: u64,
+    cached_bounds: Option<(Vec3, Vec3)>,
 }
 
 impl GraphPipelines {
@@ -355,9 +437,8 @@ impl GraphPipelines {
                 ro_storage_entry(2, wgpu::ShaderStages::VERTEX),
                 ro_storage_entry(3, wgpu::ShaderStages::VERTEX),
                 ro_storage_entry(4, wgpu::ShaderStages::VERTEX),
-                // Per-edge RGBA tint. All-1.0 when untinted so the
-                // uniform `edge_color` flows through unchanged.
-                ro_storage_entry(5, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
+                ro_storage_entry(5, wgpu::ShaderStages::VERTEX),
+                ro_storage_entry(6, wgpu::ShaderStages::VERTEX),
             ],
         });
 
@@ -532,6 +613,13 @@ impl GraphPipelines {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
+        let node_degrees_cpu = compute_node_degrees(n_nodes as usize, &graph.edges);
+        let node_degrees_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("node_degrees_storage"),
+            contents: bytemuck::cast_slice(&node_degrees_cpu),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
         // Per-edge color buffer. Default = the uniform `edge_color` so
         // every edge renders correctly until a style update pushes
         // community-tinted values.
@@ -627,6 +715,7 @@ impl GraphPipelines {
                 bg_entry(3, &edges_buf),
                 bg_entry(4, &dim_alpha_buf),
                 bg_entry(5, &edge_colors_buf),
+                bg_entry(6, &node_degrees_buf),
             ],
         });
 
@@ -683,11 +772,13 @@ impl GraphPipelines {
 
         let colors_base = graph.colors.clone();
         let sizes_base = graph.sizes.clone();
+        let cached_bounds = compute_bounds(&graph.positions);
         self.buffers = Some(Buffers {
             positions,
             colors: colors_buf,
             sizes: sizes_buf,
             edges: edges_buf,
+            node_degrees: node_degrees_buf,
             edge_colors: edge_colors_buf,
             shape_ids: shape_ids_buf,
             cluster_ids: cluster_ids_buf,
@@ -712,6 +803,7 @@ impl GraphPipelines {
             positions_readback: Arc::new(Mutex::new(PositionsReadbackState::Idle)),
             positions_frame_idx: 0,
             last_positions_copy_frame: 0,
+            cached_bounds,
         });
 
         // Wire the region-map compute bind group to the freshly-created
@@ -952,6 +1044,7 @@ impl GraphPipelines {
             drop(view);
         }
         b.positions_staging.unmap();
+        b.cached_bounds = compute_bounds(&b.positions_cpu);
         if let Ok(mut g) = b.positions_readback.lock() {
             *g = PositionsReadbackState::Idle;
         }
@@ -977,6 +1070,28 @@ impl GraphPipelines {
         } else {
             effects.flags &= !FLAG_ORTHO;
         }
+        let zoom_ratio = b
+            .cached_bounds
+            .map(|(mn, mx)| {
+                let center = (mn + mx) * 0.5;
+                let radius = ((mx - mn) * 0.5).length().max(1.0);
+                match self.camera.projection {
+                    Projection::Perspective { .. } => {
+                        let fit_dist = self.camera.fit_distance(radius).max(1.0);
+                        (self.camera.position - center).length() / fit_dist
+                    }
+                    Projection::Orthographic { half_height } => {
+                        half_height / (radius * 1.7).max(1.0)
+                    }
+                }
+            })
+            .unwrap_or(1.0);
+        let layout_active =
+            self.sim_running && b.layout.as_ref().is_some_and(|l| !l.is_halted());
+        let lod = compute_edge_lod(b.n_edges, zoom_ratio, layout_active);
+        effects.edge_lod_alpha = lod.alpha;
+        effects.edge_lod_keep = lod.keep;
+        effects.edge_hub_budget = lod.hub_budget;
         queue.write_buffer(&b.effects_uniform, 0, bytemuck::bytes_of(&effects));
     }
 
@@ -1007,7 +1122,10 @@ impl GraphPipelines {
             return;
         }
 
-        if b.n_edges > 0 {
+        let edges_visible = (self.effects.edge_alpha_mul >= 1.0e-4
+            && self.effects.shader_intensity >= 1.0e-4)
+            || self.effects.hovered_edge != u32::MAX;
+        if b.n_edges > 0 && edges_visible {
             rpass.set_pipeline(&self.edge_pipeline);
             rpass.set_bind_group(0, &b.edge_bind_group, &[]);
             rpass.draw(0..4, 0..b.n_edges);
@@ -1500,9 +1618,10 @@ impl GraphPipelines {
         if n == 0 {
             return;
         }
+        let active = !members.is_empty() || focused.is_some();
         let dim_others: f32 = 0.25;
         let mut out: Vec<f32> = vec![1.0; n];
-        if !members.is_empty() || focused.is_some() {
+        if active {
             for v in out.iter_mut() {
                 *v = dim_others;
             }
@@ -1518,6 +1637,7 @@ impl GraphPipelines {
             }
         }
         queue.write_buffer(&b.dim_alpha, 0, bytemuck::cast_slice(&out));
+        self.set_flag(FLAG_FOCUS_ACTIVE, active);
     }
 
     /// Push the filter evaluator's soft-focus mask. This deliberately keeps
@@ -1546,6 +1666,7 @@ impl GraphPipelines {
             }
         }
         queue.write_buffer(&b.dim_alpha, 0, bytemuck::cast_slice(&out));
+        self.set_flag(FLAG_FOCUS_ACTIVE, matching.is_some());
     }
 
     /// Push the per-node filter mask. Unlike [`Self::set_focus_set`], this
@@ -1578,6 +1699,7 @@ impl GraphPipelines {
             }
         }
         queue.write_buffer(&b.dim_alpha, 0, bytemuck::cast_slice(&out));
+        self.set_flag(FLAG_FOCUS_ACTIVE, false);
     }
 
     /// Stash the currently-hovered node index for the shader's hover
@@ -1803,6 +1925,7 @@ impl GraphPipelines {
 
         // Refresh the CPU mirror so raycasts / bounds() see the seed.
         b.positions_cpu = positions.to_vec();
+        b.cached_bounds = compute_bounds(&b.positions_cpu);
 
         // Re-init the active physics layout from the CSR buffers so the GPU
         // sim resumes from the seed (positions carried via CsrInput.positions).
@@ -2003,6 +2126,7 @@ impl GraphPipelines {
         // Refresh the CPU mirror so raycasts and `bounds()` see the new
         // positions instead of the pre-solve state.
         b.positions_cpu = positions;
+        b.cached_bounds = compute_bounds(&b.positions_cpu);
 
         // Tear down any active physics layout so `compute_step` doesn't
         // immediately stomp the freshly-written positions.
@@ -2067,22 +2191,7 @@ impl GraphPipelines {
 
     /// Axis-aligned bounds of the loaded node positions.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
-        let b = self.buffers.as_ref()?;
-        if b.positions_cpu.is_empty() {
-            return None;
-        }
-        let mut mn = Vec3::splat(f32::INFINITY);
-        let mut mx = Vec3::splat(f32::NEG_INFINITY);
-        for chunk in b.positions_cpu.chunks_exact(3) {
-            let p = Vec3::new(chunk[0], chunk[1], chunk[2]);
-            mn = mn.min(p);
-            mx = mx.max(p);
-        }
-        if mn.is_finite() && mx.is_finite() {
-            Some((mn, mx))
-        } else {
-            None
-        }
+        self.buffers.as_ref().and_then(|b| b.cached_bounds)
     }
 
     /// Re-fit the camera to the current bounds. Bound to the F key.
