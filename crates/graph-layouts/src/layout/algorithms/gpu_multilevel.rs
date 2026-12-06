@@ -151,7 +151,7 @@ fn pass3(
         timestamp_writes: None,
     });
     cp.set_pipeline(pipe);
-    cp.set_bind_group(0, bg0, &[]);
+    cp.set_bind_group(0, bg0, &[0]);
     cp.set_bind_group(1, bg1, &[]);
     cp.set_bind_group(2, bg2, &[]);
     cp.dispatch_workgroups(grid.0, grid.1, 1);
@@ -1157,7 +1157,6 @@ impl GpuMultilevel {
                     wgpu::BindGroupEntry { binding: 1, resource: pout.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: self.scratch.vel.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: lv.off.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: lv.neigh.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: self.sim_params_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 6, resource: self.scratch.energy.as_entire_binding() },
                 ],
@@ -1165,14 +1164,16 @@ impl GpuMultilevel {
             let bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ml_force_g1"),
                 layout: ctx.oct_bgl,
-                entries: &[wgpu::BindGroupEntry { binding: 1, resource: ctx.oct_dummy.as_entire_binding() }],
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 1, resource: ctx.oct_dummy.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: ctx.oct_dummy.as_entire_binding() },
+                ],
             });
             let bg2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ml_force_g2"),
                 layout: ctx.spring_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: lv.virt_csr.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: lv.virt_eoff.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: self.scratch.spring_partial.as_entire_binding() },
                 ],
             });

@@ -302,16 +302,14 @@ fn radix_scatter(
     }
 }
 
-// ---- Generic exclusive scans (reduce -> serial block scan -> fixup) --------
+// ---- Generic exclusive scans (parallel Blelloch + multi-level fixup) -------
 //
-// Each `*_local` kernel exclusive-scans its own 64-block and writes the
-// block total; the single-workgroup `*_serial` kernel exclusive-scans the
-// block totals in place, looping over chunks so it works for any number of
-// blocks; `*_fixup` adds the scanned block offset back. No assumption that
-// the block sums fit one workgroup.
+// `scan_local_*` runs a 64-lane parallel Blelloch exclusive scan in workgroup
+// shared memory and writes each block's total to `scan_bs_*[block]`. The host
+// chains `scan_local_*` across levels until the top level fits one workgroup,
+// then unwinds with `scan_fixup_*`.
 
 var<workgroup> sc_tmp: array<u32, 64>;
-var<workgroup> sc_carry: u32;
 
 @compute @workgroup_size(64)
 fn scan_local_u32(
@@ -320,51 +318,45 @@ fn scan_local_u32(
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
     let block = block_index(wid, nwg);
-    let idx = block * 64u + lid.x;
+    let t = lid.x;
+    let idx = block * 64u + t;
     var v = 0u;
     if (idx < scan_dims.len) { v = scan_data_u32[idx]; }
-    sc_tmp[lid.x] = v;
+    sc_tmp[t] = v;
     workgroupBarrier();
-    if (lid.x == 0u) {
-        var acc = 0u;
-        for (var k = 0u; k < 64u; k = k + 1u) {
-            let t = sc_tmp[k];
-            sc_tmp[k] = acc;
-            acc = acc + t;
-        }
-        scan_bs_u32[block] = acc;
-    }
-    workgroupBarrier();
-    if (idx < scan_dims.len) { scan_data_u32[idx] = sc_tmp[lid.x]; }
-}
 
-@compute @workgroup_size(64)
-fn scan_serial_u32(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let m = scan_dims.nblocks;
-    if (lid.x == 0u) { sc_carry = 0u; }
-    workgroupBarrier();
-    var base = 0u;
-    loop {
-        if (base >= m) { break; }
-        let idx = base + lid.x;
-        var v = 0u;
-        if (idx < m) { v = scan_bs_u32[idx]; }
-        sc_tmp[lid.x] = v;
+    var offset = 1u;
+    for (var d = 32u; d > 0u; d = d >> 1u) {
+        if (t < d) {
+            let ai = offset * (2u * t + 1u) - 1u;
+            let bi = offset * (2u * t + 2u) - 1u;
+            sc_tmp[bi] = sc_tmp[bi] + sc_tmp[ai];
+        }
+        offset = offset << 1u;
         workgroupBarrier();
-        if (lid.x == 0u) {
-            var acc = sc_carry;
-            for (var k = 0u; k < 64u; k = k + 1u) {
-                let t = sc_tmp[k];
-                sc_tmp[k] = acc;
-                acc = acc + t;
-            }
-            sc_carry = acc;
+    }
+
+    if (t == 0u) {
+        if (block < scan_dims.nblocks) {
+            scan_bs_u32[block] = sc_tmp[63u];
+        }
+        sc_tmp[63u] = 0u;
+    }
+    workgroupBarrier();
+
+    for (var d = 1u; d < 64u; d = d << 1u) {
+        offset = offset >> 1u;
+        if (t < d) {
+            let ai = offset * (2u * t + 1u) - 1u;
+            let bi = offset * (2u * t + 2u) - 1u;
+            let x = sc_tmp[ai];
+            sc_tmp[ai] = sc_tmp[bi];
+            sc_tmp[bi] = sc_tmp[bi] + x;
         }
         workgroupBarrier();
-        if (idx < m) { scan_bs_u32[idx] = sc_tmp[lid.x]; }
-        workgroupBarrier();
-        base = base + 64u;
     }
+
+    if (idx < scan_dims.len) { scan_data_u32[idx] = sc_tmp[t]; }
 }
 
 @compute @workgroup_size(64)
@@ -375,13 +367,12 @@ fn scan_fixup_u32(
 ) {
     let block = block_index(wid, nwg);
     let idx = block * 64u + lid.x;
-    if (idx < scan_dims.len) {
+    if (idx < scan_dims.len && block < scan_dims.nblocks) {
         scan_data_u32[idx] = scan_data_u32[idx] + scan_bs_u32[block];
     }
 }
 
 var<workgroup> scv_tmp: array<vec4<f32>, 64>;
-var<workgroup> scv_carry: vec4<f32>;
 
 @compute @workgroup_size(64)
 fn scan_local_v4(
@@ -390,51 +381,45 @@ fn scan_local_v4(
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
     let block = block_index(wid, nwg);
-    let idx = block * 64u + lid.x;
+    let t = lid.x;
+    let idx = block * 64u + t;
     var v = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (idx < scan_dims.len) { v = scan_data_v4[idx]; }
-    scv_tmp[lid.x] = v;
+    scv_tmp[t] = v;
     workgroupBarrier();
-    if (lid.x == 0u) {
-        var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        for (var k = 0u; k < 64u; k = k + 1u) {
-            let t = scv_tmp[k];
-            scv_tmp[k] = acc;
-            acc = acc + t;
-        }
-        scan_bs_v4[block] = acc;
-    }
-    workgroupBarrier();
-    if (idx < scan_dims.len) { scan_data_v4[idx] = scv_tmp[lid.x]; }
-}
 
-@compute @workgroup_size(64)
-fn scan_serial_v4(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let m = scan_dims.nblocks;
-    if (lid.x == 0u) { scv_carry = vec4<f32>(0.0, 0.0, 0.0, 0.0); }
-    workgroupBarrier();
-    var base = 0u;
-    loop {
-        if (base >= m) { break; }
-        let idx = base + lid.x;
-        var v = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        if (idx < m) { v = scan_bs_v4[idx]; }
-        scv_tmp[lid.x] = v;
+    var offset = 1u;
+    for (var d = 32u; d > 0u; d = d >> 1u) {
+        if (t < d) {
+            let ai = offset * (2u * t + 1u) - 1u;
+            let bi = offset * (2u * t + 2u) - 1u;
+            scv_tmp[bi] = scv_tmp[bi] + scv_tmp[ai];
+        }
+        offset = offset << 1u;
         workgroupBarrier();
-        if (lid.x == 0u) {
-            var acc = scv_carry;
-            for (var k = 0u; k < 64u; k = k + 1u) {
-                let t = scv_tmp[k];
-                scv_tmp[k] = acc;
-                acc = acc + t;
-            }
-            scv_carry = acc;
+    }
+
+    if (t == 0u) {
+        if (block < scan_dims.nblocks) {
+            scan_bs_v4[block] = scv_tmp[63u];
+        }
+        scv_tmp[63u] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    workgroupBarrier();
+
+    for (var d = 1u; d < 64u; d = d << 1u) {
+        offset = offset >> 1u;
+        if (t < d) {
+            let ai = offset * (2u * t + 1u) - 1u;
+            let bi = offset * (2u * t + 2u) - 1u;
+            let x = scv_tmp[ai];
+            scv_tmp[ai] = scv_tmp[bi];
+            scv_tmp[bi] = scv_tmp[bi] + x;
         }
         workgroupBarrier();
-        if (idx < m) { scan_bs_v4[idx] = scv_tmp[lid.x]; }
-        workgroupBarrier();
-        base = base + 64u;
     }
+
+    if (idx < scan_dims.len) { scan_data_v4[idx] = scv_tmp[t]; }
 }
 
 @compute @workgroup_size(64)
@@ -445,7 +430,7 @@ fn scan_fixup_v4(
 ) {
     let block = block_index(wid, nwg);
     let idx = block * 64u + lid.x;
-    if (idx < scan_dims.len) {
+    if (idx < scan_dims.len && block < scan_dims.nblocks) {
         scan_data_v4[idx] = scan_data_v4[idx] + scan_bs_v4[block];
     }
 }
