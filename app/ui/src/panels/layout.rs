@@ -760,6 +760,12 @@ fn select_remote_engine(engine_id: &str) {
     }
     persist(&st);
     *STATE.write() = st;
+    // The large-graph auto-pause guards the in-process sim only; a worker
+    // engine's frames stay cheap to draw, so follow them.
+    if AUTO_PAUSE_NODES.peek().is_some() {
+        *AUTO_PAUSE_NODES.write() = None;
+        render::set_sim_running(true);
+    }
     request_remote_selection();
 }
 
