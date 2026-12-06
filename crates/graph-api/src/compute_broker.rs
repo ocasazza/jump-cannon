@@ -212,14 +212,17 @@ impl ComputeBroker {
                 let health = response.into_inner();
                 status.worker_ok = health.ok;
                 // No Subscribe stream is held while no WebSocket client watches;
-                // a reachable worker still counts as connected.
+                // a reachable worker still counts as connected, and the broker's
+                // selection (applied on the next Subscribe) is the one to report.
                 status.connected |= health.ok;
-                status.requested_layout_id = health.requested_layout_id;
-                status.effective_layout_id = health.effective_layout_id;
-                status.fallback_reason =
-                    (!health.fallback_reason.is_empty()).then_some(health.fallback_reason);
                 status.graph_revision = health.graph_revision;
-                status.selection_generation = health.selection_generation;
+                if self.inner.ws_count.load(Ordering::Acquire) > 0 {
+                    status.requested_layout_id = health.requested_layout_id;
+                    status.effective_layout_id = health.effective_layout_id;
+                    status.fallback_reason =
+                        (!health.fallback_reason.is_empty()).then_some(health.fallback_reason);
+                    status.selection_generation = health.selection_generation;
+                }
             }
             Ok(Err(error)) => status.worker_status_error = Some(error.to_string()),
             Err(_) => status.worker_status_error = Some("worker health timed out".into()),
