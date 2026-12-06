@@ -22,13 +22,92 @@ pub fn positions_buffer(graph: &VaultGraph) -> Vec<u8> {
 }
 
 /// Flat [src_idx, tgt_idx, ...] little-endian u32 buffer using dense node indices.
-pub fn edges_buffer(graph: &VaultGraph, id_to_idx: &HashMap<String, u32>) -> Vec<u8> {
+pub fn edges_buffer(graph: &VaultGraph) -> Vec<u8> {
     let mut out = Vec::with_capacity(graph.edges.len() * 8);
     for edge in &graph.edges {
-        if let (Some(&s), Some(&t)) = (id_to_idx.get(&edge.source), id_to_idx.get(&edge.target)) {
-            out.extend_from_slice(&s.to_le_bytes());
-            out.extend_from_slice(&t.to_le_bytes());
+        if let (Some(s), Some(t)) = (
+            graph.nodes.get_index_of(&edge.source),
+            graph.nodes.get_index_of(&edge.target),
+        ) {
+            out.extend_from_slice(&(s as u32).to_le_bytes());
+            out.extend_from_slice(&(t as u32).to_le_bytes());
         }
+    }
+    out
+}
+
+/// Symmetrized CSR adjacency buffer for `/graph/csr.bin` built with a 2-pass
+/// counting sort directly from dense LE `(u32, u32)` edges.
+/// Format: `[u32 n_nodes][u32 n_edges][u32 × (n_nodes+1) offsets][u32 × n_edges neighbors]`.
+pub fn csr_bin_buffer(n_nodes: u32, edges_bytes: &[u8]) -> Vec<u8> {
+    let n = n_nodes as usize;
+    let mut degrees = vec![0u32; n];
+    for chunk in edges_bytes.chunks_exact(8) {
+        let s = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let t = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if s == t {
+            continue;
+        }
+        degrees[s as usize] += 1;
+        degrees[t as usize] += 1;
+    }
+
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut running = 0u32;
+    for &deg in &degrees {
+        offsets.push(running);
+        running = running
+            .checked_add(deg)
+            .expect("CSR directed edge count fits in u32");
+    }
+    offsets.push(running);
+    let n_edges = running;
+
+    let mut cursor = offsets[..n].to_vec();
+    let mut neighbors = vec![0u32; n_edges as usize];
+    for chunk in edges_bytes.chunks_exact(8) {
+        let s = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let t = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if s == t {
+            continue;
+        }
+        let ps = cursor[s as usize] as usize;
+        neighbors[ps] = t;
+        cursor[s as usize] += 1;
+
+        let pt = cursor[t as usize] as usize;
+        neighbors[pt] = s;
+        cursor[t as usize] += 1;
+    }
+
+    let mut out = Vec::with_capacity(8 + 4 * offsets.len() + 4 * neighbors.len());
+    out.extend_from_slice(&n_nodes.to_le_bytes());
+    out.extend_from_slice(&n_edges.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        out.extend_from_slice(bytemuck::cast_slice(&offsets));
+        out.extend_from_slice(bytemuck::cast_slice(&neighbors));
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for v in &offsets {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in &neighbors {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Compact length-prefixed UTF-8 node ID buffer: `[u32 count]([u32 byte_len][utf8 bytes])...`.
+pub fn ids_bin_buffer(graph: &VaultGraph) -> Vec<u8> {
+    let total_str_bytes: usize = graph.nodes.keys().map(String::len).sum();
+    let mut out = Vec::with_capacity(4 + graph.nodes.len() * 4 + total_str_bytes);
+    out.extend_from_slice(&(graph.nodes.len() as u32).to_le_bytes());
+    for id in graph.nodes.keys() {
+        out.extend_from_slice(&(id.len() as u32).to_le_bytes());
+        out.extend_from_slice(id.as_bytes());
     }
     out
 }
@@ -48,11 +127,7 @@ pub struct EdgeKinds {
     pub indices: Vec<u8>,
 }
 
-pub fn edge_kinds(
-    graph: &VaultGraph,
-    id_to_idx: &HashMap<String, u32>,
-    declared: &[EdgeTypeSchema],
-) -> EdgeKinds {
+pub fn edge_kinds(graph: &VaultGraph, declared: &[EdgeTypeSchema]) -> EdgeKinds {
     let declared_keys: HashSet<&str> = declared.iter().map(|edge_type| edge_type.key.as_str()).collect();
     let mut extra: BTreeSet<&str> = BTreeSet::new();
     for edge in &graph.edges {
@@ -73,7 +148,7 @@ pub fn edge_kinds(
 
     let mut indices = Vec::with_capacity(graph.edges.len() * 2);
     for edge in &graph.edges {
-        if id_to_idx.contains_key(&edge.source) && id_to_idx.contains_key(&edge.target) {
+        if graph.nodes.contains_key(&edge.source) && graph.nodes.contains_key(&edge.target) {
             let slot = edge
                 .kind
                 .as_deref()
@@ -212,13 +287,11 @@ mod tests {
         g.add_edge(typed("a", "c", "alpha")); // undeclared, sorts before zeta
         g.add_edge(typed("b", "a", "in_repo"));
 
-        let id_to_idx: HashMap<String, u32> =
-            g.nodes.keys().enumerate().map(|(i, id)| (id.clone(), i as u32)).collect();
         let declared = [
             EdgeTypeSchema::directed("in_repo", ""),
             EdgeTypeSchema::directed("pursues", ""),
         ];
-        let kinds = edge_kinds(&g, &id_to_idx, &declared);
+        let kinds = edge_kinds(&g, &declared);
 
         assert_eq!(kinds.palette, ["in_repo", "pursues", "alpha", "zeta"]);
         let decoded: Vec<u16> = kinds
@@ -228,6 +301,28 @@ mod tests {
             .collect();
         // One slot per served edge, in `/graph/edges` order: 0 = untyped.
         assert_eq!(decoded, [2, 0, 4, 3, 1]);
-        assert_eq!(decoded.len() * 8, edges_buffer(&g, &id_to_idx).len());
+        assert_eq!(decoded.len() * 8, edges_buffer(&g).len());
+    }
+
+    #[test]
+    fn csr_bin_counting_sort_symmetrizes_and_drops_self_loops() {
+        use vault_data::VaultEdge;
+
+        let mut g = VaultGraph::new();
+        for id in ["a", "b", "c"] {
+            g.add_node(VaultNode { id: id.into(), ..Default::default() });
+        }
+        g.add_edge(VaultEdge::new("a", "b"));
+        g.add_edge(VaultEdge::new("b", "b")); // self-loop skipped
+        g.add_edge(VaultEdge::new("c", "a"));
+
+        let edges = edges_buffer(&g);
+        let csr = csr_bin_buffer(g.nodes.len() as u32, &edges);
+        let words: Vec<u32> = csr
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // n_nodes=3, n_edges=4, offsets=[0, 2, 3, 4], neighbors=[1, 2, 0, 0]
+        assert_eq!(words, vec![3, 4, 0, 2, 3, 4, 1, 2, 0, 0]);
     }
 }
