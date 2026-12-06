@@ -168,6 +168,8 @@ pub struct Fa2BhEngine {
     descriptor: LayoutDescriptor,
     settings: Fa2BhSettings,
     gpu: Option<Gpu>,
+    /// Convergence detector: halt sim when movement flatlines.
+    converge: super::converge::ConvergeDetector,
 }
 
 impl Fa2BhEngine {
@@ -178,6 +180,7 @@ impl Fa2BhEngine {
             descriptor: Self::descriptor_static(),
             settings: Fa2BhSettings::default(),
             gpu: None,
+            converge: super::converge::ConvergeDetector::default_for_nodes(0),
         }
     }
 
@@ -216,6 +219,8 @@ impl LayoutEngine for Fa2BhEngine {
         let typed: Fa2BhSettings = serde_json::from_value(params.clone())
             .map_err(|e| format!("decode fa2-bh settings: {e}"))?;
         self.settings = typed;
+        self.converge
+            .reset(self.gpu.as_ref().map_or(0, |g| g.n_nodes as usize));
         Ok(())
     }
 
@@ -540,6 +545,7 @@ impl LayoutEngine for Fa2BhEngine {
             cpu_positions: positions_vec4,
             oct_build: OctreeBuild::default(),
         });
+        self.converge.reset(n);
         Ok(())
     }
 
@@ -688,7 +694,12 @@ impl LayoutEngine for Fa2BhEngine {
         gpu.readback_buf.unmap();
         // Flip ping-pong: this step's OUT is next step's IN.
         gpu.read_idx ^= 1;
+        self.converge.update(&out, n);
         StepOutput::positions_only(out)
+    }
+
+    fn is_halted(&self) -> bool {
+        self.converge.is_halted()
     }
 }
 

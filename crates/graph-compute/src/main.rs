@@ -78,8 +78,15 @@ async fn main() -> Result<()> {
     tokio::spawn(async move { run_sim_loop(sim_state, tick_hz).await });
 
     let svc = ComputeService::new(state);
+    let max_msg: usize = std::env::var("GRAPH_COMPUTE_MAX_MESSAGE_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256 * 1024 * 1024); // 256 MiB default
+    let compute_svc = ComputeServer::new(svc)
+        .max_decoding_message_size(max_msg)
+        .max_encoding_message_size(max_msg);
     Server::builder()
-        .add_service(ComputeServer::new(svc))
+        .add_service(compute_svc)
         .serve(bind)
         .await?;
     Ok(())
