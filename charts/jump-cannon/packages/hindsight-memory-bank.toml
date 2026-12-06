@@ -117,6 +117,13 @@ searchable = true
 facetable = true
 
 [[schema.fields]]
+key = "collapsed_count"
+field_type = "number"
+required = false
+searchable = true
+facetable = true
+
+[[schema.fields]]
 key = "mention_count"
 field_type = "number"
 required = false
@@ -221,6 +228,9 @@ id_pointer = "/id"
 node_type = "memory"
 tags_pointer = "/tags"
 skip_unless = { pointer = "/state", equals = "valid" }
+
+[parser.collections.nodes.collapse_on]
+pointer = "/text"
 
 [parser.collections.nodes.doctype]
 pointer = "/fact_type"

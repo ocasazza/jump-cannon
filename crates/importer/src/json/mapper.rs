@@ -96,6 +96,10 @@ impl GraphMapper for ManifestMapper {
         let mut by_title_ci: HashMap<&str, HashMap<String, String>> = HashMap::new();
 
         // --- pass 1: nodes ----------------------------------------------------
+        // local -> collapse_value map, populated alongside nodes when
+        // collapse_on is declared, so we do not re-iterate the documents.
+        let mut collapse_values: HashMap<&str, HashMap<String, String>> = HashMap::new();
+
         for collection in &self.config().collections {
             let Produces::Nodes(rules) = &collection.produces else {
                 continue;
@@ -142,6 +146,15 @@ impl GraphMapper for ManifestMapper {
                     continue;
                 }
                 let node_id = self.namespace.node_id(&local)?;
+                // Record the collapse key value if this collection collapses.
+                if let Some(collapse) = &rules.collapse_on {
+                    if let Some(collapse_value) = pointer_str(document, &collapse.pointer) {
+                        collapse_values
+                            .entry(collection.name.as_str())
+                            .or_default()
+                            .insert(node_id.clone(), collapse_value);
+                    }
+                }
                 let title = title_for(&rules.title, document, &raw_id);
                 let tags = tags_for(rules, document);
                 let node_type = doctype_for(rules, document);
@@ -200,6 +213,54 @@ impl GraphMapper for ManifestMapper {
             }
         }
 
+        // --- collapse: one node per shared value -------------------------------
+        // Canonical node per group is the smallest node_id, so the choice does
+        // not depend on page order. Duplicates are remapped in pass 2.
+        let mut collapse_remap: HashMap<String, String> = HashMap::new();
+        let mut collapsed_counts: HashMap<String, usize> = HashMap::new();
+
+        for collection in &self.config().collections {
+            let Produces::Nodes(rules) = &collection.produces else {
+                continue;
+            };
+            if rules.collapse_on.is_none() {
+                continue;
+            }
+            let Some(values) = collapse_values.get(collection.name.as_str()) else {
+                continue;
+            };
+            let mut groups: HashMap<&str, Vec<&str>> = HashMap::new();
+            for (node_id, value) in values {
+                groups
+                    .entry(value.as_str())
+                    .or_default()
+                    .push(node_id.as_str());
+            }
+            for node_ids in groups.values().filter(|ids| ids.len() > 1) {
+                let canonical = *node_ids.iter().min().expect("group has >1 member");
+                collapsed_counts.insert(canonical.to_string(), node_ids.len());
+                for dup in node_ids.iter().filter(|id| **id != canonical) {
+                    collapse_remap.insert((*dup).to_string(), canonical.to_string());
+                }
+            }
+        }
+        if !collapse_remap.is_empty() {
+            graph.nodes.retain(|id, _| !collapse_remap.contains_key(id));
+            search_documents.retain(|d| !collapse_remap.contains_key(&d.node_id));
+            for (id, count) in &collapsed_counts {
+                if let Some(node) = graph.nodes.get_mut(id) {
+                    node.meta
+                        .frontmatter
+                        .insert("collapsed_count".to_string(), serde_json::json!(count));
+                }
+            }
+            for doc in &mut search_documents {
+                if let Some(count) = collapsed_counts.get(&doc.node_id) {
+                    doc.insert("collapsed_count".to_string(), serde_json::json!(count));
+                }
+            }
+        }
+
         // --- pass 2: edges ----------------------------------------------------
         // One dedupe set across every edge source, so a package rule cannot
         // duplicate an API-provided link (or vice versa). Identity is the
@@ -210,6 +271,19 @@ impl GraphMapper for ManifestMapper {
                              target: String,
                              kind: Option<String>,
                              dedupe: Dedupe| {
+            let (source, target) =
+                match (collapse_remap.get(&source), collapse_remap.get(&target)) {
+                    (None, None) => (source, target),
+                    (s, t) => {
+                        let source = s.cloned().unwrap_or(source);
+                        let target = t.cloned().unwrap_or(target);
+                        // Collapsing both endpoints onto one node is not a relation.
+                        if source == target {
+                            return;
+                        }
+                        (source, target)
+                    }
+                };
             let key = match dedupe {
                 Dedupe::None => None,
                 Dedupe::Ordered => Some((source.clone(), target.clone())),
