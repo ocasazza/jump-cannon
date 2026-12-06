@@ -125,6 +125,8 @@ thread_local! {
     static CAPTURE_IDX: Cell<u64> = const { Cell::new(0) };
     // Last (depth, stride) pushed into the ring, so a knob change reconciles.
     static PREV_KNOBS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    // Last-seen positions version; skip capture + push when unchanged.
+    static LAST_POS_VER: Cell<u64> = const { Cell::new(0) };
     // One-shot: a step/play/slider control fired — push a fresh seek to the
     // GPU even if the index didn't change. Set by the controls, cleared by
     // the ticker (the egui `seek_dirty` flag).
@@ -137,6 +139,7 @@ thread_local! {
 pub(crate) fn reset_for_graph_session() {
     RING.with(|r| r.borrow_mut().clear());
     CAPTURE_IDX.with(|c| c.set(0));
+    LAST_POS_VER.with(|c| c.set(0));
     SEEK_DIRTY.with(|c| c.set(false));
     *SCRUB.write() = ScrubState::Live;
     *BUFFERED_LEN.write() = 0;
@@ -269,8 +272,13 @@ fn tick() {
 
         let paused = matches!(*SCRUB.peek(), ScrubState::Paused { .. });
 
-        // Capture from the live CPU position mirror (only while live).
-        if !paused {
+        let pos_ver = crate::render::inspect_host(|h| h.pipes.positions_version())
+            .unwrap_or(0);
+        let ver_changed = pos_ver != LAST_POS_VER.with(Cell::get);
+
+        // Capture from the live CPU position mirror (only while live, and
+        // only when positions actually changed — skips the to_vec() alloc).
+        if !paused && ver_changed {
             let n = CAPTURE_IDX.with(|c| {
                 let n = c.get().wrapping_add(1);
                 c.set(n);
@@ -285,7 +293,12 @@ fn tick() {
                     }
                 }
             }
+        } else if !paused {
+            // Version unchanged: still bump the capture counter so stride
+            // cadence stays consistent.
+            CAPTURE_IDX.with(|c| c.set(c.get().wrapping_add(1)));
         }
+        LAST_POS_VER.with(|v| v.set(pos_ver));
 
         mirror(&ring);
 

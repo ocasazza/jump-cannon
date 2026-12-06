@@ -127,6 +127,8 @@ pub struct Fa2BruteEngine {
     descriptor: LayoutDescriptor,
     settings: Fa2Settings,
     gpu: Option<Gpu>,
+    /// Convergence detector: halt sim when movement flatlines.
+    converge: super::converge::ConvergeDetector,
 }
 
 impl Fa2BruteEngine {
@@ -137,6 +139,7 @@ impl Fa2BruteEngine {
             descriptor: Self::descriptor_static(),
             settings: Fa2Settings::default(),
             gpu: None,
+            converge: super::converge::ConvergeDetector::default_for_nodes(0),
         }
     }
 
@@ -174,6 +177,8 @@ impl LayoutEngine for Fa2BruteEngine {
         let typed: Fa2Settings = serde_json::from_value(params.clone())
             .map_err(|e| format!("decode fa2-brute settings: {e}"))?;
         self.settings = typed;
+        self.converge
+            .reset(self.gpu.as_ref().map_or(0, |g| g.n_nodes as usize));
         Ok(())
     }
 
@@ -451,6 +456,7 @@ impl LayoutEngine for Fa2BruteEngine {
             stats_byte_len,
             adaptive: super::fa2_speed::AdaptiveSpeed::default(),
         });
+        self.converge.reset(n);
         Ok(())
     }
 
@@ -563,7 +569,12 @@ impl LayoutEngine for Fa2BruteEngine {
         }
         drop(data);
         gpu.readback_buf.unmap();
+        self.converge.update(&out, n);
         StepOutput::positions_only(out)
+    }
+
+    fn is_halted(&self) -> bool {
+        self.converge.is_halted()
     }
 }
 

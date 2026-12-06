@@ -11,10 +11,11 @@
 //! exponential backoff (1s → cap 30s, reset on a successful dial), covering
 //! local worker restarts and Kubernetes pod replacement alike.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
+use tokio::sync::RwLock as TokioRwLock;
 use tokio::task::JoinHandle;
 use tonic::transport::Channel;
 
@@ -33,6 +34,15 @@ pub fn configured_worker_url(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|url| !url.is_empty())
         .map(str::to_string)
+}
+
+/// Maximum gRPC message size for the broker client, in bytes.
+/// `JUMP_CANNON_COMPUTE_MAX_MESSAGE_BYTES` (default 256 MiB).
+fn max_message_bytes() -> usize {
+    std::env::var("JUMP_CANNON_COMPUTE_MAX_MESSAGE_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256 * 1024 * 1024)
 }
 
 #[derive(Clone)]
@@ -101,7 +111,7 @@ impl RemoteLayout {
 struct Inner {
     /// `None` until the dial succeeds. After connect, holds the broadcast
     /// sender used to fan PositionDeltas out to WS clients.
-    tx: tokio::sync::RwLock<Option<broadcast::Sender<PositionDelta>>>,
+    tx: TokioRwLock<Option<broadcast::Sender<PositionDelta>>>,
     /// Live status flag — flips `true` once a `Subscribe` stream is open
     /// and `false` when the inner loop breaks out (worker closed, error,
     /// dial failed). Exposed via `/compute/health` so the renderer can
@@ -109,14 +119,14 @@ struct Inner {
     connected: std::sync::atomic::AtomicBool,
     /// Last-known URL the loop is dialing. Set on `connect()`; read by
     /// `/compute/health` and the one-shot `list_engines` dial.
-    url: tokio::sync::RwLock<Option<String>>,
+    url: TokioRwLock<Option<String>>,
     /// The currently-selected remote layout (ADR-002), carrying `layout_id` +
     /// `params` + the resolved geometric `attributes`. Seeded by env via
     /// `connect_with`, replayed on every reconnect, and swapped by `reselect`.
     /// Exposed (its `layout_id`) as `active` on `/compute/engines`. Held behind
     /// a lock so the forwarder reads the live value on each resubscribe and
     /// `reselect` can update it from a handler without racing the loop.
-    selection: tokio::sync::RwLock<SelectionState>,
+    selection: TokioRwLock<SelectionState>,
     /// Graph revision graph-api most recently loaded into the worker. Forward
     /// subscriptions request it and reject frames for any other graph.
     expected_revision: std::sync::atomic::AtomicU64,
@@ -125,21 +135,33 @@ struct Inner {
     /// torn down (no leak) and subsequent `/graph/layout/stream` frames
     /// come from the newly-selected engine.
     forwarder: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// Number of active WebSocket subscribers (`/graph/layout/stream`
+    /// clients). When this drops to zero the forwarder task is aborted
+    /// (the gRPC Subscribe stream is torn down); the next WS connect
+    /// restarts it. The forwarder sends its latest frame first so new
+    /// subscribers see the current layout immediately.
+    ws_count: AtomicI64,
+    /// Most recent `PositionDelta` forwarded from the worker. Sent to new
+    /// subscribers before they join the broadcast stream, so they always
+    /// receive the latest layout frame on connect.
+    latest_frame: TokioRwLock<Option<PositionDelta>>,
 }
 
 impl ComputeBroker {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Inner {
-                tx: tokio::sync::RwLock::new(None),
+                tx: TokioRwLock::new(None),
                 connected: std::sync::atomic::AtomicBool::new(false),
-                url: tokio::sync::RwLock::new(None),
-                selection: tokio::sync::RwLock::new(SelectionState {
+                url: TokioRwLock::new(None),
+                selection: TokioRwLock::new(SelectionState {
                     layout: RemoteLayout::default(),
                     generation: 0,
                 }),
                 expected_revision: std::sync::atomic::AtomicU64::new(0),
                 forwarder: tokio::sync::Mutex::new(None),
+                ws_count: AtomicI64::new(0),
+                latest_frame: TokioRwLock::new(None),
             }),
         }
     }
@@ -173,9 +195,12 @@ impl ComputeBroker {
         }
 
         let health = tokio::time::timeout(Duration::from_millis(750), async {
+            let max_msg = max_message_bytes();
             let mut client = ComputeClient::connect(url)
                 .await
-                .map_err(anyhow::Error::from)?;
+                .map_err(anyhow::Error::from)?
+                .max_decoding_message_size(max_msg)
+                .max_encoding_message_size(max_msg);
             client
                 .health(HealthRequest {})
                 .await
@@ -186,12 +211,18 @@ impl ComputeBroker {
             Ok(Ok(response)) => {
                 let health = response.into_inner();
                 status.worker_ok = health.ok;
-                status.requested_layout_id = health.requested_layout_id;
-                status.effective_layout_id = health.effective_layout_id;
-                status.fallback_reason =
-                    (!health.fallback_reason.is_empty()).then_some(health.fallback_reason);
+                // No Subscribe stream is held while no WebSocket client watches;
+                // a reachable worker still counts as connected, and the broker's
+                // selection (applied on the next Subscribe) is the one to report.
+                status.connected |= health.ok;
                 status.graph_revision = health.graph_revision;
-                status.selection_generation = health.selection_generation;
+                if self.inner.ws_count.load(Ordering::Acquire) > 0 {
+                    status.requested_layout_id = health.requested_layout_id;
+                    status.effective_layout_id = health.effective_layout_id;
+                    status.fallback_reason =
+                        (!health.fallback_reason.is_empty()).then_some(health.fallback_reason);
+                    status.selection_generation = health.selection_generation;
+                }
             }
             Ok(Err(error)) => status.worker_status_error = Some(error.to_string()),
             Err(_) => status.worker_status_error = Some("worker health timed out".into()),
@@ -220,7 +251,7 @@ impl ComputeBroker {
             generation: 1,
         };
 
-        self.spawn_forwarder(url, tx).await;
+        self.spawn_forwarder_if_watched(url, tx).await;
         Ok(())
     }
 
@@ -239,9 +270,12 @@ impl ComputeBroker {
         let url = self.inner.url.read().await.clone().ok_or_else(|| {
             anyhow::anyhow!("compute broker not connected (no worker URL configured)")
         })?;
+        let max_msg = max_message_bytes();
         let mut client = ComputeClient::connect(url.clone())
             .await
-            .map_err(|e| anyhow::anyhow!("dial worker for LoadGraph: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("dial worker for LoadGraph: {e}"))?
+            .max_decoding_message_size(max_msg)
+            .max_encoding_message_size(max_msg);
         let resp = client
             .load_graph(LoadGraphRequest {
                 csr,
@@ -268,7 +302,7 @@ impl ComputeBroker {
         // LoadGraph clears the worker's active engine. Restarting Subscribe
         // both re-initializes it and binds the stream to the new revision.
         if let Some(tx) = self.inner.tx.read().await.as_ref().cloned() {
-            self.spawn_forwarder(url, tx).await;
+            self.spawn_forwarder_if_watched(url, tx).await;
         }
         Ok(resp.n_nodes)
     }
@@ -338,8 +372,19 @@ impl ComputeBroker {
             }
         };
 
-        self.spawn_forwarder(url, tx).await;
+        self.spawn_forwarder_if_watched(url, tx).await;
         Ok(update)
+    }
+
+    /// Hold the worker's Subscribe stream only while a WebSocket client
+    /// watches: the worker steps only for live receivers. With none, drop any
+    /// forwarder; the first `subscribe` dials with the then-current selection.
+    async fn spawn_forwarder_if_watched(&self, url: String, tx: broadcast::Sender<PositionDelta>) {
+        if self.inner.ws_count.load(Ordering::Acquire) > 0 {
+            self.spawn_forwarder(url, tx).await;
+        } else if let Some(old) = self.inner.forwarder.lock().await.take() {
+            old.abort();
+        }
     }
 
     /// (Re)spawn the reconnecting forwarder task, aborting any previous one.
@@ -393,7 +438,10 @@ impl ComputeBroker {
                     )
                 };
 
-                let mut client = ComputeClient::new(channel);
+                let max_msg = max_message_bytes();
+                let mut client = ComputeClient::new(channel)
+                    .max_decoding_message_size(max_msg)
+                    .max_encoding_message_size(max_msg);
                 let graph_revision = inner.expected_revision.load(Ordering::Acquire);
 
                 let stream = match client
@@ -447,6 +495,11 @@ impl ComputeBroker {
                                     "dropping layout frame for a stale selection"
                                 );
                                 continue;
+                            }
+                            // Cache the latest frame for new subscribers.
+                            {
+                                let mut latest = inner.latest_frame.write().await;
+                                *latest = Some(frame.clone());
                             }
                             let _ = tx.send(frame);
                         }
@@ -513,7 +566,10 @@ impl ComputeBroker {
                 return EnginesView::disconnected(active, selection_generation);
             }
         };
-        let mut client = ComputeClient::new(channel);
+        let max_msg = max_message_bytes();
+        let mut client = ComputeClient::new(channel)
+            .max_decoding_message_size(max_msg)
+            .max_encoding_message_size(max_msg);
         let resp = match client.list_engines(ListEnginesRequest {}).await {
             Ok(r) => r.into_inner(),
             Err(e) => {
@@ -540,20 +596,58 @@ impl ComputeBroker {
         }
     }
 
-    /// Subscribe to the broadcast. Returns `None` if the broker hasn't
-    /// connected to a worker yet.
-    pub async fn subscribe(&self) -> Option<broadcast::Receiver<PositionDelta>> {
-        self.inner.tx.read().await.as_ref().map(|tx| tx.subscribe())
+    /// Subscribe to the broadcast, returning the receiver plus the latest
+    /// cached frame (if any). Returns `None` if the broker hasn't connected
+    /// to a worker yet.
+    ///
+    /// Increments the WS subscriber refcount; call [`unsubscribe`](Self::unsubscribe)
+    /// when the WS client disconnects. The forwarder task is restarted
+    /// when the first subscriber arrives; its gRPC Subscribe stream is
+    /// torn down when the last subscriber leaves.
+    pub async fn subscribe(
+        &self,
+    ) -> Option<(broadcast::Receiver<PositionDelta>, Option<PositionDelta>)> {
+        let (rx, tx_for_forwarder, url) = {
+            let guard = self.inner.tx.read().await;
+            let tx = guard.as_ref()?;
+            let rx = tx.subscribe();
+            let tx_clone = tx.clone();
+            let url = self.inner.url.read().await.clone();
+            (rx, tx_clone, url)
+        };
+        let latest = self.inner.latest_frame.read().await.clone();
+
+        let prev = self.inner.ws_count.fetch_add(1, Ordering::Relaxed);
+
+        // If this is the first subscriber, restart the forwarder so the
+        // gRPC Subscribe stream is re-established.
+        if prev == 0 {
+            if let Some(url) = url {
+                self.spawn_forwarder(url, tx_for_forwarder).await;
+            }
+        }
+
+        Some((rx, latest))
     }
 
-    /// Number of live broadcast receivers (open `/graph/layout/stream`
-    /// WebSocket clients). Used by the GPU-session controller's idle
-    /// auto-park rule: zero subscribers means no renderer is consuming
-    /// remote frames.
+    /// Number of live WebSocket subscribers (tracked by refcount, not
+    /// broadcast receiver_count).
     pub async fn subscriber_count(&self) -> usize {
-        match self.inner.tx.read().await.as_ref() {
-            Some(tx) => tx.receiver_count(),
-            None => 0,
+        self.inner.ws_count.load(Ordering::Relaxed) as usize
+    }
+
+    /// Decrement the WS subscriber refcount. When it reaches zero, abort
+    /// the forwarder task so the gRPC Subscribe stream is torn down.
+    pub async fn unsubscribe(&self) {
+        let prev = self.inner.ws_count.fetch_sub(1, Ordering::Relaxed);
+        if prev == 1 {
+            let mut fwd = self.inner.forwarder.lock().await;
+            // A subscriber that arrived meanwhile owns the new forwarder.
+            if self.inner.ws_count.load(Ordering::Acquire) == 0 {
+                if let Some(handle) = fwd.take() {
+                    handle.abort();
+                }
+            }
         }
     }
 

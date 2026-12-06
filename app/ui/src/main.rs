@@ -981,12 +981,13 @@ fn commit_server_graph(mut ctx: Ctx, epoch: u64, graph: GraphData) -> bool {
     panels::layout::set_expected_graph_revision(revision);
     panels::style::reset_for_graph_session(true, revision);
     let n_nodes = graph.n_nodes as usize;
+    let n_edges = graph.n_edges as usize;
     ctx.graph.set(Some(graph));
     // Metric-driven styling fetches the server's own buffers lazily
     // (reset_for_graph_session above arms the fetch path); computing them
     // in-browser here would rebuild the whole topology on the main thread
     // for every server load.
-    panels::layout::auto_pause_large_graph(n_nodes);
+    panels::layout::auto_pause_large_graph(n_nodes, n_edges);
     true
 }
 
@@ -1021,6 +1022,12 @@ pub(crate) fn replace_with_client_graph(
         .as_ref()
         .map(|g| g.n_nodes as usize)
         .unwrap_or(0);
+    let n_edges = ctx
+        .graph
+        .read()
+        .as_ref()
+        .map(|g| g.n_edges as usize)
+        .unwrap_or(0);
     if n_nodes <= client_metrics::CLIENT_METRICS_MAX_NODES {
         let metrics = ctx.graph.read().as_ref().map(client_metrics::compute);
         if let Some(metrics) = metrics {
@@ -1034,7 +1041,7 @@ pub(crate) fn replace_with_client_graph(
     // A client graph supersedes any in-flight server load: close the store
     // so the GlobalLoadingBar cannot dangle over a mounted canvas.
     panel_kit::loading::loading_store("graph", "loading graph…").succeed();
-    panels::layout::auto_pause_large_graph(n_nodes);
+    panels::layout::auto_pause_large_graph(n_nodes, n_edges);
 }
 
 pub(crate) async fn reload_graph(mut ctx: Ctx) {

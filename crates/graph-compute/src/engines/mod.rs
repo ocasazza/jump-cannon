@@ -32,6 +32,7 @@ use graph_layouts::{LayoutDescriptor, LayoutId};
 
 use crate::sim::CsrGraph;
 
+pub mod converge;
 pub mod cpu_spring;
 pub mod fa2_bh;
 pub mod fa2_brute;

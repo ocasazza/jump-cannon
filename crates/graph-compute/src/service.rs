@@ -678,6 +678,13 @@ pub async fn run_sim_loop(state: Arc<SimState>, _tick_hz: f32) {
             continue;
         }
 
+        // Skip stepping when no subscribers are attached — GPU work is
+        // pointless if nobody consumes the frames.
+        if state.tx.receiver_count() == 0 {
+            *state.active.lock().await = Some(active);
+            continue;
+        }
+
         let (output, active) = tokio::task::spawn_blocking(move || {
             let out = active.engine.step(&mut active.ctx);
             (out, active)
@@ -819,6 +826,38 @@ mod tests {
         assert_eq!(number_value_to_json(0.0), serde_json::json!(0));
         assert!(number_value_to_json(1.5).as_f64().unwrap() == 1.5);
         assert!(number_value_to_json(-3.0).as_i64() == Some(-3));
+    }
+
+    /// The is_halted default on the trait is false.
+    #[test]
+    fn is_halted_defaults_to_false() {
+        use crate::engines::LayoutEngine;
+        let engine = crate::engines::CpuSpringEngine::new();
+        assert!(!engine.is_halted());
+    }
+
+    /// is_halted after reset: the converge detector in engines that override
+    /// it must return false after a fresh init.
+    #[test]
+    fn is_halted_returns_false_after_reset() {
+        let mut d = crate::engines::converge::ConvergeDetector::default_for_nodes(2);
+        // Run to halt.
+        let small = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut halted = false;
+        for _ in 0..20 {
+            if d.update(&small, 2) {
+                halted = true;
+                break;
+            }
+        }
+        // Should halt within 10 steps (default converge_steps).
+        assert!(halted);
+        assert!(d.is_halted());
+        // Reset.
+        d.reset(2);
+        assert!(!d.is_halted());
+        assert_eq!(d.frame_count(), 0);
+        assert_eq!(d.under_count(), 0);
     }
 
     #[test]

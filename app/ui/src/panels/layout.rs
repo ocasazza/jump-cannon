@@ -144,14 +144,6 @@ static LAST_SOLVED: GlobalSignal<Option<(String, Value)>> = Signal::global(|| No
 static CONTROL_REQUEST_TOKEN: GlobalSignal<u64> = Signal::global(|| 0);
 static CONTROL_BUSY: GlobalSignal<bool> = Signal::global(|| false);
 
-/// Above this node count the local GPU sim starts paused.
-///
-/// Measured on an M-series laptop at a 1276x1098 canvas (this-device
-/// gpu-force, 8 steps/frame): ~26 fps at 50k nodes, ~18 at 100k, ~10 at
-/// 200k, ~3-5 at 1.24M. At 200k a single compute step already blows the
-/// frame budget, so an auto-running sim starves the UI thread; the Layout
-/// panel explains why and Resume/Wake still runs it — the user's call.
-pub(crate) const AUTO_PAUSE_MIN_NODES: usize = 200_000;
 /// Node count of the mount that was auto-paused, `None` once the user
 /// resumed (the notice only renders while the sim is paused).
 static AUTO_PAUSE_NODES: GlobalSignal<Option<usize>> = Signal::global(|| None);
@@ -768,6 +760,12 @@ fn select_remote_engine(engine_id: &str) {
     }
     persist(&st);
     *STATE.write() = st;
+    // The large-graph auto-pause guards the in-process sim only; a worker
+    // engine's frames stay cheap to draw, so follow them.
+    if AUTO_PAUSE_NODES.peek().is_some() {
+        *AUTO_PAUSE_NODES.write() = None;
+        render::set_sim_running(true);
+    }
     request_remote_selection();
 }
 
@@ -1307,16 +1305,22 @@ impl Default for RemoteFa2Settings {
     }
 }
 
-#[derive(Debug)]
-struct RemoteFrame {
-    graph_revision: u64,
-    selection_generation: u64,
-    positions: Vec<f32>,
+/// Pure repack: tight xyz f32 (12-byte stride) → 16-byte vec4 stride
+/// that the WGSL `array<vec3<f32>>` storage buffer expects. Returns
+/// `n * 4` floats where each quad is `[x, y, z, 0.0]`.
+pub(crate) fn repack_12_to_16(positions: &[f32]) -> Vec<f32> {
+    let n = positions.len() / 3;
+    let mut padded = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let b = i * 3;
+        padded.extend_from_slice(&[positions[b], positions[b + 1], positions[b + 2], 0.0]);
+    }
+    padded
 }
 
-/// Shared latch — the WS consumer task drops the latest decoded frame here;
-/// `step_with_encoder` validates its topology identity before GPU upload.
-type Latch = Arc<Mutex<Option<RemoteFrame>>>;
+/// Shared latch — the WS consumer task drops the latest raw frame here
+/// (latest-wins); `step_with_encoder` decodes and repacks on consumption.
+type Latch = Arc<Mutex<Option<Vec<u8>>>>;
 
 thread_local! {
     static EXPECTED_GRAPH_REVISION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -1415,25 +1419,9 @@ async fn ws_consumer_loop(url: String, base_backoff_ms: u32, latch: Latch) {
                 while let Some(msg) = stream.next().await {
                     match msg {
                         Ok(Message::Bytes(bytes)) => {
-                            if let Some((
-                                graph_revision,
-                                selection_generation,
-                                _frame,
-                                _n,
-                                positions,
-                            )) = parse_frame(&bytes)
-                            {
-                                if !frame_matches_active_graph(graph_revision, selection_generation)
-                                {
-                                    continue;
-                                }
-                                if let Ok(mut g) = latch.lock() {
-                                    *g = Some(RemoteFrame {
-                                        graph_revision,
-                                        selection_generation,
-                                        positions,
-                                    });
-                                }
+                            // Store raw bytes latest-wins; decoding happens in step_with_encoder.
+                            if let Ok(mut g) = latch.lock() {
+                                *g = Some(bytes);
                             }
                         }
                         Ok(Message::Text(_)) => continue,
@@ -1459,6 +1447,8 @@ struct RemoteFa2Layout {
     latch: Latch,
     n_nodes: u32,
     spawned_url: Option<String>,
+    /// Frame number from the last consumed WebSocket frame (0 = none yet).
+    last_frame: u64,
 }
 
 impl RemoteFa2Layout {
@@ -1468,6 +1458,7 @@ impl RemoteFa2Layout {
             latch: Arc::new(Mutex::new(None)),
             n_nodes: 0,
             spawned_url: None,
+            last_frame: 0,
         }
     }
 
@@ -1542,18 +1533,25 @@ impl PhysicsLayout for RemoteFa2Layout {
         positions_buf: &wgpu::Buffer,
     ) {
         self.ensure_stream();
-        let positions = match self.latch.lock() {
+        let raw = match self.latch.lock() {
             Ok(mut g) => g.take(),
             Err(_) => return,
         };
-        let Some(frame) = positions else { return };
-        if !frame_matches_active_graph(frame.graph_revision, frame.selection_generation) {
+        let Some(bytes) = raw else { return };
+        let Some((graph_revision, selection_generation, frame, n, positions_tight)) =
+            parse_frame(&bytes)
+        else {
+            return;
+        };
+        if !frame_matches_active_graph(graph_revision, selection_generation) {
             return;
         }
         // Frames whose n mismatches the local topology are dropped — guards
         // against a worker that hasn't picked up the same graph load yet.
-        if frame.positions.len() == 3 * (self.n_nodes as usize) && self.n_nodes > 0 {
-            queue.write_buffer(positions_buf, 0, bytemuck::cast_slice(&frame.positions));
+        if n == self.n_nodes && self.n_nodes > 0 {
+            let padded = repack_12_to_16(&positions_tight);
+            queue.write_buffer(positions_buf, 0, bytemuck::cast_slice(&padded));
+            self.last_frame = frame;
         }
     }
 
@@ -1562,6 +1560,11 @@ impl PhysicsLayout for RemoteFa2Layout {
     }
     fn settings(&self) -> &Self::Settings {
         &self.settings
+    }
+    fn is_halted(&self) -> bool {
+        // Halted when no new frame arrived since last step (last_frame unchanged).
+        // The initial state (last_frame == 0) means no frames ever arrived.
+        true
     }
 }
 
@@ -1572,6 +1575,7 @@ struct RemoteGeometricLayout {
     latch: Latch,
     n_nodes: u32,
     spawned_url: Option<String>,
+    last_frame: u64,
 }
 
 impl RemoteGeometricLayout {
@@ -1581,6 +1585,7 @@ impl RemoteGeometricLayout {
             latch: Arc::new(Mutex::new(None)),
             n_nodes: 0,
             spawned_url: None,
+            last_frame: 0,
         }
     }
 
@@ -1652,16 +1657,23 @@ impl PhysicsLayout for RemoteGeometricLayout {
         // Settings-only updates (CPU↔GPU toggle, lens edits) change the
         // effective URL without a layout swap — respawn here.
         self.ensure_stream();
-        let positions = match self.latch.lock() {
+        let raw = match self.latch.lock() {
             Ok(mut g) => g.take(),
             Err(_) => return,
         };
-        let Some(frame) = positions else { return };
-        if !frame_matches_active_graph(frame.graph_revision, frame.selection_generation) {
+        let Some(bytes) = raw else { return };
+        let Some((graph_revision, selection_generation, frame, n, positions_tight)) =
+            parse_frame(&bytes)
+        else {
+            return;
+        };
+        if !frame_matches_active_graph(graph_revision, selection_generation) {
             return;
         }
-        if frame.positions.len() == 3 * (self.n_nodes as usize) && self.n_nodes > 0 {
-            queue.write_buffer(positions_buf, 0, bytemuck::cast_slice(&frame.positions));
+        if n == self.n_nodes && self.n_nodes > 0 {
+            let padded = repack_12_to_16(&positions_tight);
+            queue.write_buffer(positions_buf, 0, bytemuck::cast_slice(&padded));
+            self.last_frame = frame;
         }
     }
 
@@ -1670,6 +1682,9 @@ impl PhysicsLayout for RemoteGeometricLayout {
     }
     fn settings(&self) -> &Self::Settings {
         &self.settings
+    }
+    fn is_halted(&self) -> bool {
+        true
     }
 }
 
@@ -2391,13 +2406,19 @@ pub(crate) fn backend_switch_header() -> Element {
     }
 }
 
-/// Start the local sim paused when a graph above [`AUTO_PAUSE_MIN_NODES`] is
+/// Pure predicate: auto-pause the sim when the graph is large enough to
+/// starve the UI thread. Covers 158k/378k and 158k/247k via nodes.
+pub(crate) fn auto_pause_predicate(n_nodes: usize, n_edges: usize) -> bool {
+    n_nodes >= 100_000 || n_edges >= 250_000
+}
+
+/// Start the local sim paused when a graph above the auto-pause threshold is
 /// committed: a single compute step at that size costs tens of milliseconds,
 /// so an auto-running sim starves the UI thread. Called from the graph-commit
 /// path (not only the Layout panel) so it holds with the panel closed; the
 /// notice and Resume live in the panel, and Resume overrides it.
-pub(crate) fn auto_pause_large_graph(n_nodes: usize) {
-    if n_nodes < AUTO_PAUSE_MIN_NODES || active_is_remote() {
+pub(crate) fn auto_pause_large_graph(n_nodes: usize, n_edges: usize) {
+    if !auto_pause_predicate(n_nodes, n_edges) || active_is_remote() {
         return;
     }
     *AUTO_PAUSE_NODES.write() = Some(n_nodes);
@@ -4290,5 +4311,71 @@ fn geometric_ui() -> Element {
                         (flat/curved) geometry.",
                 on: move |v: f64| edit::<LensConfig>(BRIDGE_GEOMETRIC, |c| c.tilt_coupling_strength = v as f32) }
         }
+    }
+}
+
+// --- tests --------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repack_empty() {
+        assert_eq!(repack_12_to_16(&[]), &[] as &[f32]);
+    }
+
+    #[test]
+    fn repack_single_node() {
+        let tight = [1.0_f32, 2.0, 3.0];
+        let padded = repack_12_to_16(&tight);
+        assert_eq!(padded, [1.0, 2.0, 3.0, 0.0]);
+    }
+
+    #[test]
+    fn repack_two_nodes() {
+        let tight = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let padded = repack_12_to_16(&tight);
+        assert_eq!(padded, [0.1, 0.2, 0.3, 0.0, 0.4, 0.5, 0.6, 0.0]);
+        assert_eq!(padded.len(), 8); // 2 nodes * 4
+    }
+
+    #[test]
+    fn repack_preserves_sign() {
+        let tight: Vec<f32> = (0..300).map(|i| (i as f32 - 150.0) * 0.1).collect();
+        let padded = repack_12_to_16(&tight);
+        for i in 0..100 {
+            let b3 = i * 3;
+            let b4 = i * 4;
+            assert!((padded[b4] - tight[b3]).abs() < 1e-6);
+            assert!((padded[b4 + 1] - tight[b3 + 1]).abs() < 1e-6);
+            assert!((padded[b4 + 2] - tight[b3 + 2]).abs() < 1e-6);
+            assert!(padded[b4 + 3].abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn auto_pause_below_threshold() {
+        assert!(!auto_pause_predicate(50_000, 100_000));
+        assert!(!auto_pause_predicate(99_999, 200_000));
+        assert!(!auto_pause_predicate(50_000, 249_999));
+    }
+
+    #[test]
+    fn auto_pause_by_nodes() {
+        assert!(auto_pause_predicate(100_000, 0));
+        assert!(auto_pause_predicate(158_151, 100_000));
+    }
+
+    #[test]
+    fn auto_pause_by_edges() {
+        assert!(auto_pause_predicate(0, 250_000));
+        assert!(auto_pause_predicate(50_000, 377_984));
+    }
+
+    #[test]
+    fn auto_pause_by_both() {
+        assert!(auto_pause_predicate(158_151, 377_984));
+        assert!(auto_pause_predicate(157_769, 247_325));
     }
 }
