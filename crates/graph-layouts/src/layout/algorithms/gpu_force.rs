@@ -719,6 +719,14 @@ const HALT_FRAMES: u32 = 30;
 /// sites in sync if either knob shifts again.
 const HALT_GRACE_STEPS: u32 = 600;
 
+/// Steps after a wake before the sim halts even if max-KE never settles.
+/// 6000 steps is ~12 s at 54k nodes (4 steps/call, 120 fps).
+const HALT_MAX_STEPS: u32 = 6000;
+
+fn step_budget_exhausted(steps_since_wake: u32) -> bool {
+    steps_since_wake >= HALT_MAX_STEPS
+}
+
 impl GpuForceLayout {
     pub fn new(options: GpuForceOptions) -> Self {
         Self {
@@ -1078,6 +1086,16 @@ impl GpuForceLayout {
             }
         }
 
+        // Max-KE never drops under the threshold on hub-heavy graphs (hub
+        // fans keep oscillating at the cooling floor), so the step budget
+        // is what actually brings the sim to rest.
+        if !self.halted && step_budget_exhausted(self.steps_since_wake) {
+            log::info!(
+                "gpu_force: halted (step budget {HALT_MAX_STEPS} reached, max_ke={:.4})",
+                self.last_max_ke
+            );
+            self.halted = true;
+        }
         if self.halted {
             // Sim is at rest. No dispatch, no readback. The renderer will
             // still draw the last positions (they live in the shared buffer).
@@ -3756,6 +3774,14 @@ impl Octree {
 mod tests {
     use super::*;
     use crate::types::{Edge, Node};
+
+    #[test]
+    fn step_budget_halts_after_max_steps_since_wake() {
+        assert!(!step_budget_exhausted(0));
+        assert!(!step_budget_exhausted(HALT_MAX_STEPS - 1));
+        assert!(step_budget_exhausted(HALT_MAX_STEPS));
+        assert!(HALT_MAX_STEPS > HALT_GRACE_STEPS);
+    }
 
     /// Serializes the GPU tests in THIS binary: running all six concurrently
     /// creates six wgpu devices at once, which trips Metal validation errors
