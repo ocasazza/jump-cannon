@@ -67,18 +67,20 @@ struct EffectsUniform {
     clip_near:             f32,
     clip_far:              f32,
     focus_attr_center:     f32,  // [0,1]
-    _pad_v2:               vec2<f32>,
+    edge_lod_alpha:        f32,
+    edge_lod_keep:         f32,
     flags:                 u32,
     hovered_node:          u32,
     hovered_edge:          u32,   // u32::MAX = no edge hover (unused in node.wgsl)
-    _pad_hover:            u32,
+    edge_hub_budget:       f32,
 };
 // Keep in sync with FLAG_* in pipelines.rs.
-const FLAG_DOF:   u32 = 1u;
-const FLAG_FOG:   u32 = 2u;
-const FLAG_CLIP:  u32 = 4u;
-const FLAG_ATTR:  u32 = 8u;
-const FLAG_ORTHO: u32 = 16u;
+const FLAG_DOF:          u32 = 1u;
+const FLAG_FOG:          u32 = 2u;
+const FLAG_CLIP:         u32 = 4u;
+const FLAG_ATTR:         u32 = 8u;
+const FLAG_ORTHO:        u32 = 16u;
+const FLAG_FOCUS_ACTIVE: u32 = 32u;
 
 @group(0) @binding(0) var<uniform> camera:  CameraUniform;
 @group(0) @binding(1) var<uniform> effects: EffectsUniform;
@@ -137,16 +139,21 @@ fn vs_main(
         return out;
     }
 
-    let view_pos = camera.view * vec4<f32>(inst_pos, 1.0);
-    let view_dist = -view_pos.z;
-    out.view_dist = view_dist;
-
     var clip = camera.view_proj * vec4<f32>(inst_pos, 1.0);
-    if (clip.w <= 0.0) {
+    if (clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.view_dist = 0.0;
         out.coc_ratio = 1.0;
         return out;
     }
+
+    // Skip view-space transform when no effect needs view_dist.
+    var view_dist = 0.0;
+    if ((effects.flags & (FLAG_DOF | FLAG_FOG | FLAG_CLIP)) != 0u) {
+        let view_pos = camera.view * vec4<f32>(inst_pos, 1.0);
+        view_dist = -view_pos.z;
+    }
+    out.view_dist = view_dist;
 
     // Clipping slab: a point sprite lives entirely at its own depth, so
     // a vertex-stage cull is exact (no fragment discard needed).
@@ -187,6 +194,13 @@ fn vs_main(
 
     let screen = max(camera.screen, vec2<f32>(1.0, 1.0));
     let px = vec2<f32>(effective_size, effective_size) / screen * 2.0;
+
+    // Frustum-cull sprites whose expanded quad falls completely off-screen.
+    if (abs(clip.x) > clip.w * (1.0 + px.x) || abs(clip.y) > clip.w * (1.0 + px.y)) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+
     clip = vec4<f32>(clip.xy + corner * px * clip.w, clip.zw);
     out.clip_pos = clip;
     return out;

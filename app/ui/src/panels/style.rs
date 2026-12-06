@@ -733,6 +733,35 @@ fn edge_colors_from_kinds(
     out
 }
 
+/// Zero out alpha (`a = 0.0`) for edges whose kind is in `hidden_kinds` so
+/// `edge.wgsl::vs_main` culls them before any vertex transform.
+pub(crate) fn apply_edge_kind_visibility(
+    edge_colors: &mut [f32],
+    kinds: Option<&crate::api::EdgeKinds>,
+    hidden_kinds: &HashSet<String>,
+) {
+    if hidden_kinds.is_empty() {
+        return;
+    }
+    let Some(kinds) = kinds else { return };
+    let n_edges = edge_colors.len() / 4;
+    if kinds.slots.len() != n_edges {
+        return;
+    }
+    let mut hidden_slot = vec![false; kinds.kinds.len() + 1];
+    hidden_slot[0] = hidden_kinds.contains("");
+    for (idx, name) in kinds.kinds.iter().enumerate() {
+        if hidden_kinds.contains(name) {
+            hidden_slot[idx + 1] = true;
+        }
+    }
+    for (edge_idx, &slot) in kinds.slots.iter().enumerate() {
+        if hidden_slot.get(usize::from(slot)).copied().unwrap_or(false) {
+            edge_colors[edge_idx * 4 + 3] = 0.0;
+        }
+    }
+}
+
 /// Number of distinct sprite primitives node.wgsl draws (circle, square,
 /// triangle, diamond, hexagon) — data.rs::N_NODE_SHAPES.
 const N_NODE_SHAPES: u32 = 5;
@@ -780,6 +809,7 @@ fn metrics_view<'a>(
 
 static STYLE: GlobalSignal<StyleState> =
     Signal::global(|| LocalStorage::get(STORE_KEY).unwrap_or_default());
+static HIDDEN_EDGE_KINDS: GlobalSignal<HashSet<String>> = Signal::global(HashSet::new);
 
 // Plain mirrors for the spawn_local loop below — `GlobalSignal` reads
 // require a Dioxus runtime context, which a detached future doesn't have.
@@ -799,6 +829,7 @@ thread_local! {
     /// Edge kinds of the mounted server graph (`/graph/edge-kinds` +
     /// `.bin`), fetched once per graph session for `EdgeColorBy::Kind`.
     static EDGE_KINDS: RefCell<Option<crate::api::EdgeKinds>> = const { RefCell::new(None) };
+    static HIDDEN_EDGE_KINDS_TL: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The mounted server graph's revision (`None` when the server
     /// advertises none). Per-revision fetches must name exactly this
     /// revision — the same guard the bootstrap applies to its buffers.
@@ -836,6 +867,7 @@ pub(crate) fn reset_for_graph_session(server_backed: bool, revision: Option<u64>
     UNSERVED.with(|u| u.borrow_mut().clear());
     TAG_FACETS.with(|c| c.borrow_mut().take());
     EDGE_KINDS.with(|c| c.borrow_mut().take());
+    HIDDEN_EDGE_KINDS_TL.with(|h| h.borrow_mut().clear());
     METRICS_GEN.with(|g| g.set(g.get().wrapping_add(1)));
     LAST_APPLIED.with(|c| c.set(None));
 }
@@ -852,6 +884,7 @@ pub(crate) fn begin_client_session(metrics: std::collections::HashMap<String, Ve
     UNSERVED.with(|u| u.borrow_mut().clear());
     TAG_FACETS.with(|c| c.borrow_mut().take());
     EDGE_KINDS.with(|c| c.borrow_mut().take());
+    HIDDEN_EDGE_KINDS_TL.with(|h| h.borrow_mut().clear());
     METRICS_GEN.with(|g| g.set(g.get().wrapping_add(1)));
     LAST_APPLIED.with(|c| c.set(None));
 }
@@ -876,9 +909,28 @@ pub(crate) fn state_snapshot() -> StyleState {
     *STYLE.read()
 }
 
+fn clear_hidden_edge_kinds() {
+    HIDDEN_EDGE_KINDS.write().clear();
+    HIDDEN_EDGE_KINDS_TL.with(|h| h.borrow_mut().clear());
+    METRICS_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+}
+
+fn toggle_edge_kind_hidden(name: &str) {
+    let mut hidden = HIDDEN_EDGE_KINDS.write();
+    if !hidden.remove(name) {
+        hidden.insert(name.to_string());
+    }
+    let snapshot = hidden.clone();
+    drop(hidden);
+    HIDDEN_EDGE_KINDS_TL.with(|h| *h.borrow_mut() = snapshot);
+    METRICS_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+    apply_now();
+}
+
 /// Reset to the egui defaults — the palette's `reset-style` builtin
 /// (the same swap the panel's own "↺ defaults" button performs).
 pub(crate) fn reset_to_defaults() {
+    clear_hidden_edge_kinds();
     update(|s| *s = StyleState::default());
 }
 
@@ -1320,7 +1372,7 @@ fn apply_now() {
             // edge_color for every edge so per-edge tinting is inert.
             let n_edges = pipes.n_edges() as usize;
             if n_edges > 0 {
-                let edge_colors = match style.edge_color_by {
+                let mut edge_colors = match style.edge_color_by {
                     EdgeColorBy::None => {
                         let mut v = Vec::with_capacity(n_edges * 4);
                         for _ in 0..n_edges {
@@ -1348,6 +1400,18 @@ fn apply_now() {
                         )
                     }
                 };
+                HIDDEN_EDGE_KINDS_TL.with(|hidden| {
+                    let hidden = hidden.borrow();
+                    if !hidden.is_empty() {
+                        EDGE_KINDS.with(|kinds| {
+                            apply_edge_kind_visibility(
+                                &mut edge_colors,
+                                kinds.borrow().as_ref(),
+                                &hidden,
+                            );
+                        });
+                    }
+                });
                 pipes.update_edge_colors(queue, edge_colors);
             }
             let new_ptr = pipes.sizes_base().as_ptr() as usize;
@@ -1550,7 +1614,7 @@ pub fn panel(ctx: Ctx) -> Element {
             }
             div { class: "sty-reset-row",
                 button { class: "btn sty-small",
-                    onclick: move |_| update(|s| *s = StyleState::default()),
+                    onclick: move |_| reset_to_defaults(),
                     "↺ Reset"
                 }
             }
@@ -1679,12 +1743,26 @@ pub fn panel(ctx: Ctx) -> Element {
                 div { class: "sty-row sty-legend",
                     span { class: "sty-label dim", "Kinds" }
                     match &kind_legend {
-                        Some(rows) if !rows.is_empty() => rsx! {
-                            div { class: "sty-legend-rows",
-                                for (name, hex) in rows.iter() {
-                                    div { key: "{name}", class: "sty-legend-row",
-                                        span { class: "sty-swatch", style: "background:{hex}" }
-                                        span { class: "sty-legend-name", "{name}" }
+                        Some(rows) if !rows.is_empty() => {
+                            let hidden = HIDDEN_EDGE_KINDS.read().clone();
+                            rsx! {
+                                div { class: "sty-legend-rows",
+                                    for (name, hex) in rows.iter() {
+                                        {
+                                            let kind_name = name.clone();
+                                            let visible = !hidden.contains(name);
+                                            rsx! {
+                                                label { key: "{name}", class: "sty-legend-row",
+                                                    input {
+                                                        r#type: "checkbox",
+                                                        checked: visible,
+                                                        onchange: move |_| toggle_edge_kind_hidden(&kind_name),
+                                                    }
+                                                    span { class: "sty-swatch", style: "background:{hex}" }
+                                                    span { class: "sty-legend-name", "{name}" }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1754,5 +1832,31 @@ pub fn panel(ctx: Ctx) -> Element {
             {slider_row("Long-distance fade floor", "", 0.0, 0.5, 0.005, 3, s.edge_fade_floor,
                 move |v| update(|s| s.edge_fade_floor = v))}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::EdgeKinds;
+
+    #[test]
+    fn hidden_edge_kinds_zero_alpha_for_vs_cull() {
+        let kinds = EdgeKinds {
+            kinds: vec!["calls".into(), "imports".into()],
+            slots: vec![0, 1, 2, 1],
+        };
+        let fallback = [0.2, 0.3, 0.5, 0.8];
+        let mut colors =
+            edge_colors_from_kinds(Some(&kinds.slots), 4, fallback, PaletteId::Tableau20);
+        let mut hidden = HashSet::new();
+        hidden.insert("calls".to_string());
+
+        apply_edge_kind_visibility(&mut colors, Some(&kinds), &hidden);
+
+        assert!((colors[3] - 0.8).abs() < 1e-6); // untyped stays visible
+        assert_eq!(colors[7], 0.0); // "calls" culled
+        assert!((colors[11] - 0.8).abs() < 1e-6); // "imports" stays visible
+        assert_eq!(colors[15], 0.0); // "calls" culled
     }
 }
