@@ -52,8 +52,14 @@ pub struct GraphData {
 ///     (egui default `SizeBy::PageRank`, `size_mul = 0.5`).
 pub async fn load() -> Result<GraphData, api::LoadError> {
     let init = api::init_load().await?;
-    let ids_response = api::revisioned_ids_load().await?;
-    let edges_response = api::revisioned_edges_load().await?;
+    let (ids_res, edges_res, community_res, pagerank_res) = futures::join!(
+        api::revisioned_ids_load(),
+        api::revisioned_edges_load(),
+        api::revisioned_metric("community"),
+        api::revisioned_metric("pagerank"),
+    );
+    let ids_response = ids_res?;
+    let edges_response = edges_res?;
     let ids = ids_response.value;
     let edges = edges_response.value;
     let revision = init.graph_revision;
@@ -75,7 +81,7 @@ pub async fn load() -> Result<GraphData, api::LoadError> {
     }
 
     let n = init.n_nodes as usize;
-    // The three fetches above aren't atomic: a server-side graph swap
+    // The fetches above aren't atomic: a server-side graph swap
     // (vault reload, /generate) between them hands us an edge list that
     // doesn't match `n`. Fail the attempt — the caller's retry loop picks
     // up the new snapshot consistently a moment later.
@@ -88,8 +94,8 @@ pub async fn load() -> Result<GraphData, api::LoadError> {
         .into());
     }
     let mut metrics: HashMap<String, Vec<f32>> = HashMap::new();
-    for name in ["community", "pagerank"] {
-        match api::revisioned_metric(name).await {
+    for (name, res) in [("community", community_res), ("pagerank", pagerank_res)] {
+        match res {
             Ok(r) if revision == 0 || r.revision == 0 || r.revision == revision => {
                 metrics.insert(name.to_string(), r.value);
             }

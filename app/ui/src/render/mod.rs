@@ -498,7 +498,7 @@ fn to_ndc(x: f32, y: f32, w: f32, h: f32) -> [f32; 2] {
 /// Click pick: nearest node in screen space (same projection math the
 /// shaders use). Returns the node index in buffer order.
 pub fn pick(x: f32, y: f32) -> Option<u32> {
-    with_host(|h| {
+    inspect_host(|h| {
         let (w, hgt) = h.logical_size();
         let ndc = to_ndc(x, y, w, hgt);
         h.pipes.raycast(ndc[0], ndc[1], [w.max(1.0), hgt.max(1.0)])
@@ -510,7 +510,7 @@ pub fn pick(x: f32, y: f32) -> Option<u32> {
 /// `raycast_edge_idx` feed; 1.5 px is the default `edge_width` in
 /// EffectsUniform (the same constant the old `update_hover` used).
 pub fn pick_edge(x: f32, y: f32) -> Option<u32> {
-    with_host(|h| {
+    inspect_host(|h| {
         let (w, hgt) = h.logical_size();
         let ndc = to_ndc(x, y, w, hgt);
         h.pipes.raycast_edge(ndc, [w.max(1.0), hgt.max(1.0)], 1.5)

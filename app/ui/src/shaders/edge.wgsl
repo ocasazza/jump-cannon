@@ -3,7 +3,9 @@
 // the edges automatically follow — no per-frame CPU rebuild of the
 // edge vertex buffer.
 //
-// Each edge instance is a four-vertex triangle strip of constant pixel width.
+// Each edge instance is a four-vertex triangle strip of constant pixel width,
+// drawn indirectly from the compacted `visible_edges` list produced by
+// `edge_cull.wgsl`.
 //
 // Layout:
 //   group(0) binding(0)  uniform CameraUniform
@@ -13,6 +15,7 @@
 //   group(0) binding(4)  storage<read> array<f32>        dim_alpha
 //   group(0) binding(5)  storage<read> array<vec4<f32>>  edge_colors
 //   group(0) binding(6)  storage<read> array<u32>        node_degree
+//   group(0) binding(7)  storage<read> array<u32>        visible_edges
 
 struct CameraUniform {
     view_proj:  mat4x4<f32>,
@@ -23,7 +26,7 @@ struct CameraUniform {
     _pad1:      vec2<f32>,
 };
 // Layout mirrors the Rust `EffectsUniform` byte-for-byte. Keep in sync
-// with pipelines.rs and node.wgsl.
+// with pipelines.rs, node.wgsl, and edge_cull.wgsl.
 struct EffectsUniform {
     focus_depth:           f32,  // view-space radial focal distance
     focus_thickness:       f32,  // sharp band full width (view-space)
@@ -60,15 +63,15 @@ const FLAG_ORTHO:        u32 = 16u;
 const FLAG_FOCUS_ACTIVE: u32 = 32u;
 
 const HUB_DEGREE_THRESHOLD: f32 = 64.0;
-const HUB_MIN_KEEP_RATIO:   f32 = 0.05;
 
 @group(0) @binding(0) var<uniform> camera:  CameraUniform;
 @group(0) @binding(1) var<uniform> effects: EffectsUniform;
-@group(0) @binding(2) var<storage, read> positions:   array<vec3<f32>>;
-@group(0) @binding(3) var<storage, read> edges:       array<vec2<u32>>;
-@group(0) @binding(4) var<storage, read> dim_alpha:   array<f32>;
-@group(0) @binding(5) var<storage, read> edge_colors: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read> node_degree: array<u32>;
+@group(0) @binding(2) var<storage, read> positions:     array<vec3<f32>>;
+@group(0) @binding(3) var<storage, read> edges:         array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read> dim_alpha:     array<f32>;
+@group(0) @binding(5) var<storage, read> edge_colors:   array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> node_degree:   array<u32>;
+@group(0) @binding(7) var<storage, read> visible_edges: array<u32>;
 
 struct VertexOutput {
     @builtin(position) clip_pos:  vec4<f32>,
@@ -84,28 +87,13 @@ fn culled_vertex() -> VertexOutput {
     return out;
 }
 
-// PCG-RXS-M-XS hash mapped to [0, 1) for deterministic, flicker-free thinning.
-fn edge_hash01(idx: u32) -> f32 {
-    var x = idx * 747796405u + 2891336453u;
-    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
-    x = (x >> 22u) ^ x;
-    return f32(x & 0x00FFFFFFu) * (1.0 / 16777216.0);
-}
-
 @vertex
-fn vs_main(@builtin(vertex_index) corner: u32, @builtin(instance_index) edge_idx: u32) -> VertexOutput {
-    // Early-cull hidden or zero-alpha edges before any vertex loads or transforms.
+fn vs_main(@builtin(vertex_index) corner: u32, @builtin(instance_index) inst_idx: u32) -> VertexOutput {
+    let edge_idx = visible_edges[inst_idx];
     let edge_color = edge_colors[edge_idx];
-    if (effects.edge_alpha_mul < 1.0e-4 || effects.shader_intensity < 1.0e-4 || edge_color.a < 1.0e-4) {
-        return culled_vertex();
-    }
-
     let edge = edges[edge_idx];
     let d_s = dim_alpha[edge.x];
     let d_t = dim_alpha[edge.y];
-    if (d_s < 0.001 || d_t < 0.001) {
-        return culled_vertex();
-    }
 
     let s_in = d_s >= 0.999;
     let t_in = d_t >= 0.999;
@@ -124,27 +112,14 @@ fn vs_main(@builtin(vertex_index) corner: u32, @builtin(instance_index) edge_idx
     let is_focused = is_hovered || is_node_hovered
         || (((effects.flags & FLAG_FOCUS_ACTIVE) != 0u) && (focus_mul > 0.9));
 
-    // Overview LOD and hub-fan thinning/fading (bypassed for focused/hovered edges).
+    // Overview LOD alpha and hub-fan opacity fade (bypassed for focused/hovered edges).
     var hub_fade = 1.0;
     var lod_alpha = 1.0;
     if (!is_focused) {
-        if (effects.edge_lod_keep < 0.999 && edge_hash01(edge_idx) > effects.edge_lod_keep) {
-            return culled_vertex();
-        }
         lod_alpha = effects.edge_lod_alpha;
-        if (lod_alpha < 1.0e-4) {
-            return culled_vertex();
-        }
-
         let max_deg = f32(max(node_degree[edge.x], node_degree[edge.y]));
         if (max_deg > HUB_DEGREE_THRESHOLD) {
             hub_fade = 1.0 / sqrt(max_deg / HUB_DEGREE_THRESHOLD);
-            if (effects.edge_hub_budget > 0.0) {
-                let keep_prob = clamp(effects.edge_hub_budget / max_deg, HUB_MIN_KEEP_RATIO, 1.0);
-                if (keep_prob < 0.999 && edge_hash01(edge_idx ^ 0x9E3779B9u) > keep_prob) {
-                    return culled_vertex();
-                }
-            }
         }
     }
 
@@ -154,31 +129,11 @@ fn vs_main(@builtin(vertex_index) corner: u32, @builtin(instance_index) edge_idx
     let clip_src = camera.view_proj * vec4<f32>(p_src, 1.0);
     let clip_tgt = camera.view_proj * vec4<f32>(p_tgt, 1.0);
 
-    // Frustum cull: both endpoints behind camera or outside the same clip plane.
-    if ((clip_src.w <= 0.0 && clip_tgt.w <= 0.0)
-        || (clip_src.x < -clip_src.w && clip_tgt.x < -clip_tgt.w)
-        || (clip_src.x >  clip_src.w && clip_tgt.x >  clip_tgt.w)
-        || (clip_src.y < -clip_src.w && clip_tgt.y < -clip_tgt.w)
-        || (clip_src.y >  clip_src.w && clip_tgt.y >  clip_tgt.w)
-        || (clip_src.z < 0.0 && clip_tgt.z < 0.0)
-        || (clip_src.z > clip_src.w && clip_tgt.z > clip_tgt.w))
-    {
-        return culled_vertex();
-    }
-
     let w_src = max(clip_src.w, 1e-3);
     let w_tgt = max(clip_tgt.w, 1e-3);
     let ndc_src = clip_src.xy / w_src;
     let ndc_tgt = clip_tgt.xy / w_tgt;
     let dir_raw = ndc_tgt - ndc_src;
-
-    // Sub-pixel cull when both endpoints are in front of the camera.
-    if (!is_hovered && clip_src.w > 0.0 && clip_tgt.w > 0.0) {
-        let screen_delta = dir_raw * camera.screen * 0.5;
-        if (dot(screen_delta, screen_delta) < 0.25) {
-            return culled_vertex();
-        }
-    }
 
     // Per-edge constant shading hoisted out of fs_main.
     let edge_len = length(p_tgt - p_src);

@@ -287,6 +287,55 @@ fn compute_bounds(positions_cpu: &[f32]) -> Option<(Vec3, Vec3)> {
     }
 }
 
+const EDGE_CULL_WORKGROUP_SIZE: u32 = 64;
+const EDGE_CULL_MAX_WG_X: u32 = 65_535;
+const EDGE_MIN_PX: f32 = 0.5;
+
+/// WebGPU `draw_indirect` argument buffer layout (16 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub(crate) struct DrawIndirectArgs {
+    pub vertex_count: u32,
+    pub instance_count: u32,
+    pub first_vertex: u32,
+    pub first_instance: u32,
+}
+
+impl DrawIndirectArgs {
+    pub(crate) const fn empty_quads() -> Self {
+        Self {
+            vertex_count: 4,
+            instance_count: 0,
+            first_vertex: 0,
+            first_instance: 0,
+        }
+    }
+}
+
+/// Uniform parameters for `edge_cull.wgsl` (16 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub(crate) struct EdgeCullParams {
+    pub n_edges: u32,
+    pub min_px: f32,
+    pub _pad: [u32; 2],
+}
+
+/// Total 64-thread workgroups required to cover `n_edges`.
+pub(crate) fn edge_cull_workgroups(n_edges: u32) -> u32 {
+    n_edges.div_ceil(EDGE_CULL_WORKGROUP_SIZE)
+}
+
+/// 2D dispatch dimensions clamped to WebGPU's 65535 workgroups-per-dimension limit.
+pub(crate) fn edge_cull_dispatch_dims(n_edges: u32) -> (u32, u32) {
+    let total = edge_cull_workgroups(n_edges);
+    if total <= EDGE_CULL_MAX_WG_X {
+        (total, 1)
+    } else {
+        (EDGE_CULL_MAX_WG_X, total.div_ceil(EDGE_CULL_MAX_WG_X))
+    }
+}
+
 impl Default for EffectsUniform {
     fn default() -> Self {
         Self {
@@ -334,8 +383,10 @@ pub struct GraphPipelines {
     color_format: wgpu::TextureFormat,
     node_pipeline: wgpu::RenderPipeline,
     edge_pipeline: wgpu::RenderPipeline,
+    edge_cull_pipeline: wgpu::ComputePipeline,
     node_bgl: wgpu::BindGroupLayout,
     edge_bgl: wgpu::BindGroupLayout,
+    edge_cull_bgl: wgpu::BindGroupLayout,
 
     /// Lazily populated once the fetch task hands us bootstrap data.
     buffers: Option<Buffers>,
@@ -393,8 +444,15 @@ struct Buffers {
     /// Per-node attribute-focus values in [0,1] (binding 7, node shader).
     #[allow(dead_code)]
     focus_attr: wgpu::Buffer,
+    #[allow(dead_code)]
+    visible_edges: wgpu::Buffer,
+    edge_indirect_buf: wgpu::Buffer,
+    #[allow(dead_code)]
+    edge_cull_params: wgpu::Buffer,
     node_bind_group: wgpu::BindGroup,
     edge_bind_group: wgpu::BindGroup,
+    edge_cull_bind_group: wgpu::BindGroup,
+    selected_emphasis_idx: Option<u32>,
     layout: Option<Box<dyn DynPhysicsLayout>>,
     /// CPU mirrors. positions/sizes used for raycast + fit; colors_base
     /// is the per-node base RGBA so set_selected can multiply alpha
@@ -470,6 +528,23 @@ impl GraphPipelines {
                 ro_storage_entry(4, wgpu::ShaderStages::VERTEX),
                 ro_storage_entry(5, wgpu::ShaderStages::VERTEX),
                 ro_storage_entry(6, wgpu::ShaderStages::VERTEX),
+                // Compacted visible-edge index list written by edge_cull.wgsl.
+                ro_storage_entry(7, wgpu::ShaderStages::VERTEX),
+            ],
+        });
+        let edge_cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("edge cull bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                uniform_entry(1, wgpu::ShaderStages::COMPUTE),
+                uniform_entry(2, wgpu::ShaderStages::COMPUTE),
+                ro_storage_entry(3, wgpu::ShaderStages::COMPUTE),
+                ro_storage_entry(4, wgpu::ShaderStages::COMPUTE),
+                ro_storage_entry(5, wgpu::ShaderStages::COMPUTE),
+                ro_storage_entry(6, wgpu::ShaderStages::COMPUTE),
+                ro_storage_entry(7, wgpu::ShaderStages::COMPUTE),
+                rw_storage_entry(8, wgpu::ShaderStages::COMPUTE),
+                rw_storage_entry(9, wgpu::ShaderStages::COMPUTE),
             ],
         });
 
@@ -480,6 +555,10 @@ impl GraphPipelines {
         let edge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("edge.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/edge.wgsl").into()),
+        });
+        let edge_cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("edge_cull.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/edge_cull.wgsl").into()),
         });
 
         let node_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -492,6 +571,20 @@ impl GraphPipelines {
             bind_group_layouts: &[&edge_bgl],
             push_constant_ranges: &[],
         });
+        let edge_cull_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("edge cull pipeline layout"),
+            bind_group_layouts: &[&edge_cull_bgl],
+            push_constant_ranges: &[],
+        });
+        let edge_cull_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("edge cull pipeline"),
+                layout: Some(&edge_cull_pl),
+                module: &edge_cull_shader,
+                entry_point: Some("cs_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
 
         // No depth attachment (see module docs) — drop the depth state.
         let node_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -557,8 +650,10 @@ impl GraphPipelines {
             color_format,
             node_pipeline,
             edge_pipeline,
+            edge_cull_pipeline,
             node_bgl,
             edge_bgl,
+            edge_cull_bgl,
             buffers: None,
             screen_px: [1.0, 1.0],
             effects: EffectsUniform::default(),
@@ -722,6 +817,30 @@ impl GraphPipelines {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
+        let visible_edges_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("visible_edges_storage"),
+            size: (n_edges.max(1) as u64) * std::mem::size_of::<u32>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let edge_indirect_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("edge_draw_indirect"),
+            contents: bytemuck::bytes_of(&DrawIndirectArgs::empty_quads()),
+            usage: wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
+        });
+        let edge_cull_params_init = EdgeCullParams {
+            n_edges,
+            min_px: EDGE_MIN_PX,
+            _pad: [0; 2],
+        };
+        let edge_cull_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("edge_cull_params"),
+            contents: bytemuck::bytes_of(&edge_cull_params_init),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
         let node_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("node bg"),
             layout: &self.node_bgl,
@@ -747,6 +866,23 @@ impl GraphPipelines {
                 bg_entry(4, &dim_alpha_buf),
                 bg_entry(5, &edge_colors_buf),
                 bg_entry(6, &node_degrees_buf),
+                bg_entry(7, &visible_edges_buf),
+            ],
+        });
+        let edge_cull_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("edge cull bg"),
+            layout: &self.edge_cull_bgl,
+            entries: &[
+                bg_entry(0, &camera_uniform),
+                bg_entry(1, &effects_uniform),
+                bg_entry(2, &edge_cull_params_buf),
+                bg_entry(3, &positions),
+                bg_entry(4, &edges_buf),
+                bg_entry(5, &dim_alpha_buf),
+                bg_entry(6, &edge_colors_buf),
+                bg_entry(7, &node_degrees_buf),
+                bg_entry(8, &visible_edges_buf),
+                bg_entry(9, &edge_indirect_buf),
             ],
         });
 
@@ -811,8 +947,13 @@ impl GraphPipelines {
             effects_uniform,
             dim_alpha: dim_alpha_buf,
             focus_attr: focus_attr_buf,
+            visible_edges: visible_edges_buf,
+            edge_indirect_buf,
+            edge_cull_params: edge_cull_params_buf,
             node_bind_group,
             edge_bind_group,
+            edge_cull_bind_group,
+            selected_emphasis_idx: None,
             layout,
             positions_cpu: graph.positions,
             sizes_cpu: graph.sizes,
@@ -1141,6 +1282,30 @@ impl GraphPipelines {
         queue.write_buffer(&b.effects_uniform, 0, bytemuck::bytes_of(&effects));
     }
 
+    /// 1-pass compute cull for edges. Resets indirect args and compacts
+    /// surviving edge indices into `visible_edges` using the per-frame
+    /// `effects_uniform` LOD/hub-fan parameters.
+    pub fn cull_edges(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
+        let Some(b) = &self.buffers else { return };
+        if b.n_edges == 0 {
+            return;
+        }
+        queue.write_buffer(
+            &b.edge_indirect_buf,
+            0,
+            bytemuck::bytes_of(&DrawIndirectArgs::empty_quads()),
+        );
+
+        let (wg_x, wg_y) = edge_cull_dispatch_dims(b.n_edges);
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("edge cull pass"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&self.edge_cull_pipeline);
+        cpass.set_bind_group(0, &b.edge_cull_bind_group, &[]);
+        cpass.dispatch_workgroups(wg_x, wg_y, 1);
+    }
+
     /// Apply the supplied screen size + aspect to the camera. Called every
     /// frame since the panel rect can change.
     pub fn set_screen(&mut self, screen_px: [f32; 2]) {
@@ -1174,7 +1339,7 @@ impl GraphPipelines {
         if b.n_edges > 0 && edges_visible {
             rpass.set_pipeline(&self.edge_pipeline);
             rpass.set_bind_group(0, &b.edge_bind_group, &[]);
-            rpass.draw(0..4, 0..b.n_edges);
+            rpass.draw_indirect(&b.edge_indirect_buf, 0);
         }
         if b.n_nodes > 0 {
             rpass.set_pipeline(&self.node_pipeline);
@@ -1472,6 +1637,7 @@ impl GraphPipelines {
         }
         b.sizes_base = sizes.clone();
         b.sizes_cpu = sizes.clone();
+        b.selected_emphasis_idx = None;
         queue.write_buffer(&b.sizes, 0, bytemuck::cast_slice(&sizes));
     }
 
@@ -1485,11 +1651,7 @@ impl GraphPipelines {
             .unwrap_or(&[])
     }
 
-    /// Write a sizes buffer derived from `sizes_base` with `selected`
-    /// drawn at `emphasis ×` its base radius. `None` restores the base
-    /// buffer. Leaves `sizes_base` untouched so emphasis never compounds;
-    /// `sizes_cpu` (the picking radius mirror) follows the emphasised
-    /// values so the enlarged disc stays hittable.
+    /// Update only the previous and newly selected node sizes (at most 2 × 4-byte writes).
     pub fn set_selected_emphasis(
         &mut self,
         queue: &wgpu::Queue,
@@ -1499,17 +1661,33 @@ impl GraphPipelines {
         let Some(b) = self.buffers.as_mut() else {
             return;
         };
-        if b.sizes_base.len() != b.n_nodes as usize {
+        let n = b.n_nodes as usize;
+        if b.sizes_base.len() != n || b.sizes_cpu.len() != n {
             return;
         }
-        let mut out = b.sizes_base.clone();
-        if let Some(i) = selected {
-            if let Some(v) = out.get_mut(i as usize) {
-                *v *= emphasis.max(1.0);
+        if let Some(prev) = b.selected_emphasis_idx.take() {
+            if prev != selected.unwrap_or(u32::MAX) && (prev as usize) < n {
+                let base = b.sizes_base[prev as usize];
+                b.sizes_cpu[prev as usize] = base;
+                queue.write_buffer(
+                    &b.sizes,
+                    (prev as u64) * std::mem::size_of::<f32>() as u64,
+                    bytemuck::bytes_of(&base),
+                );
             }
         }
-        b.sizes_cpu = out.clone();
-        queue.write_buffer(&b.sizes, 0, bytemuck::cast_slice(&out));
+        if let Some(next) = selected {
+            if (next as usize) < n {
+                let emph = b.sizes_base[next as usize] * emphasis.max(1.0);
+                b.sizes_cpu[next as usize] = emph;
+                queue.write_buffer(
+                    &b.sizes,
+                    (next as u64) * std::mem::size_of::<f32>() as u64,
+                    bytemuck::bytes_of(&emph),
+                );
+                b.selected_emphasis_idx = Some(next);
+            }
+        }
     }
 
     /// Replace the per-node shape primitive id buffer. Length must
@@ -1695,7 +1873,7 @@ impl GraphPipelines {
         queue: &wgpu::Queue,
         matching: Option<&std::collections::HashSet<u32>>,
     ) {
-        let Some(b) = self.buffers.as_mut() else {
+        let Some(b) = self.buffers.as_ref() else {
             return;
         };
         let n = b.n_nodes as usize;
@@ -1728,7 +1906,7 @@ impl GraphPipelines {
         queue: &wgpu::Queue,
         matching: Option<&std::collections::HashSet<u32>>,
     ) {
-        let Some(b) = self.buffers.as_mut() else {
+        let Some(b) = self.buffers.as_ref() else {
             return;
         };
         let n = b.n_nodes as usize;
@@ -2291,6 +2469,19 @@ fn ro_storage_entry(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLay
     }
 }
 
+fn rw_storage_entry(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: vis,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
 fn bg_entry(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
@@ -2583,9 +2774,10 @@ impl RenderHost {
                 label: Some("graph frame"),
             });
 
-        // prepare(): compute dispatch + readback driving + uniforms.
+        // prepare(): compute dispatch + readback driving + uniforms + edge cull.
         self.pipes.compute_step(&self.device, &self.queue, &mut encoder);
         self.pipes.write_uniforms(&self.queue, screen);
+        self.pipes.cull_edges(&self.queue, &mut encoder);
 
         // paint(): edges before nodes (no depth attachment — see module docs).
         {
@@ -2682,5 +2874,37 @@ mod tests {
         assert!((keep - 0.25).abs() < 1e-5);
         let (_, keep_extreme) = hub_fan_factors(10_000, 24.0);
         assert!((keep_extreme - HUB_MIN_KEEP_RATIO).abs() < 1e-5);
+    }
+
+    #[test]
+    fn draw_indirect_args_layout_matches_webgpu_spec() {
+        assert_eq!(std::mem::size_of::<DrawIndirectArgs>(), 16);
+        assert_eq!(std::mem::align_of::<DrawIndirectArgs>(), 4);
+        let args = DrawIndirectArgs::empty_quads();
+        assert_eq!(bytemuck::bytes_of(&args).len(), 16);
+        assert_eq!(args.vertex_count, 4);
+        assert_eq!(args.instance_count, 0);
+        assert_eq!(args.first_vertex, 0);
+        assert_eq!(args.first_instance, 0);
+    }
+
+    #[test]
+    fn edge_cull_params_layout_is_16_byte_aligned() {
+        assert_eq!(std::mem::size_of::<EdgeCullParams>(), 16);
+        assert_eq!(std::mem::size_of::<EdgeCullParams>() % 16, 0);
+    }
+
+    #[test]
+    fn edge_cull_workgroup_dispatch_math() {
+        assert_eq!(edge_cull_workgroups(0), 0);
+        assert_eq!(edge_cull_workgroups(1), 1);
+        assert_eq!(edge_cull_workgroups(64), 1);
+        assert_eq!(edge_cull_workgroups(65), 2);
+        assert_eq!(edge_cull_workgroups(100_000), (100_000 + 63) / 64);
+
+        assert_eq!(edge_cull_dispatch_dims(0), (0, 1));
+        assert_eq!(edge_cull_dispatch_dims(64), (1, 1));
+        assert_eq!(edge_cull_dispatch_dims(65_535 * 64), (65_535, 1));
+        assert_eq!(edge_cull_dispatch_dims(65_535 * 64 + 1), (65_535, 2));
     }
 }
