@@ -429,6 +429,16 @@ impl GpuForceOptions {
         // 16 levels of GPU dispatch overhead; above it, the fully-device
         // multilevel seed keeps large graphs off the host entirely.
         o.seed_mode = if n > 10_000 { SeedMode::GpuMultilevel } else { SeedMode::Random };
+        // Scale inner steps down on large graphs so frame time stays bounded.
+        o.steps_per_call = if n >= 250_000 {
+            1
+        } else if n >= 100_000 {
+            2
+        } else if n >= 40_000 {
+            4
+        } else {
+            8
+        };
         o
     }
 }
@@ -1084,41 +1094,29 @@ impl GpuForceLayout {
         let floor = self.options.cooling_floor.clamp(0.0, 1.0);
         state.effective_damping = (state.effective_damping * alpha).max(floor.min(self.options.damping));
 
-        // Barnes-Hut builds its octree on the GPU once per call, recorded
-        // into the caller's encoder before the first force step. Zero host
-        // readback, no CPU tree. Exact/NegativeSampling read positions direct.
         if matches!(self.options.repulsion_mode, RepulsionMode::BarnesHut) {
-            let (pos_in, _) = state.borrowed_in_out(shared_buffer);
-            state
-                .octree
-                .encode_build(device, encoder, pos_in, &state.oct_nodes_buf);
+            let pos_in = if state.a_is_in {
+                shared_buffer
+            } else {
+                state.positions.pos_b()
+            };
+            state.octree.encode_build(device, encoder, pos_in);
         }
-        // First write_params with the *current* step_index — re-written
-        // per inner step below so the WGSL PRNG advances under negative
-        // sampling.
-        state.write_params(queue, &self.options, self.step_index);
         let steps = self.options.steps_per_call.max(1);
-        // The caller owns the shared buffer. Reuse its two ping-pong bindings
-        // within this batch, never across calls that could supply a different buffer.
-        let mut position_groups = [None, None];
-        let oct_bg = state.make_oct_bind_group(device);
-        let spring_bg = state.make_spring_bind_group(device);
+        let per_step_params =
+            matches!(self.options.repulsion_mode, RepulsionMode::NegativeSampling);
+        state.write_params_batch(device, queue, &self.options, self.step_index, steps);
+        state.ensure_borrowed_bind_groups(device, shared_buffer);
         for step_i in 0..steps {
-            if step_i > 0 {
-                self.step_index = self.step_index.wrapping_add(1);
-                state.write_params(queue, &self.options, self.step_index);
-            }
-            let group = position_groups[state.a_is_in as usize].get_or_insert_with(|| {
-                let (input, output) = state.borrowed_in_out(shared_buffer);
-                state.make_bind_group(device, input, output)
-            });
-            state.encode_spring_step(encoder, group, &oct_bg, &spring_bg);
-            state.encode_compute(encoder, group, &oct_bg, &spring_bg);
+            let dyn_offset = if per_step_params {
+                step_i * state.params_stride
+            } else {
+                0
+            };
+            state.encode_cached_step(encoder, dyn_offset);
             state.swap_position_buffers();
         }
-        // Bump once more so the next call's first step also gets a fresh
-        // seed (otherwise calls 1 and 2 would replay the same step_index).
-        self.step_index = self.step_index.wrapping_add(1);
+        self.step_index = self.step_index.wrapping_add(steps);
         self.steps_since_wake = self.steps_since_wake.saturating_add(steps);
         // Make sure the shared (external/borrowed) buffer ends up holding
         // the latest result. Convention:
@@ -1339,28 +1337,36 @@ fn encode_owned_steps(
     let floor = options.cooling_floor.clamp(0.0, 1.0);
     state.effective_damping = (state.effective_damping * alpha).max(floor.min(options.damping));
 
-    // Barnes-Hut builds its octree entirely on the GPU once per call,
-    // reading the current positions. No host readback, no CPU tree.
-    if matches!(options.repulsion_mode, RepulsionMode::BarnesHut) {
-        let (pos_in, _) = state.owned_in_out();
-        let mut enc = od.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("octree_build"),
-        });
-        state
-            .octree
-            .encode_build(&od.device, &mut enc, pos_in, &state.oct_nodes_buf);
-        od.queue.submit(Some(enc.finish()));
-    }
     let total_steps = options.steps_per_call.max(1);
-    for _ in 0..total_steps {
-        // Re-write params per step so step_index advances under negative
-        // sampling (the WGSL PRNG keys off it). Other backends ignore it but
-        // the write is cheap.
-        state.write_params(&od.queue, options, *step_index);
-        *step_index = step_index.wrapping_add(1);
-        state.dispatch_step_direct(&od.device, &od.queue);
+    let per_step_params = matches!(options.repulsion_mode, RepulsionMode::NegativeSampling);
+    state.write_params_batch(&od.device, &od.queue, options, *step_index, total_steps);
+    state.ensure_owned_bind_groups(&od.device);
+
+    let mut enc = od
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu_force_owned_batch"),
+        });
+    if matches!(options.repulsion_mode, RepulsionMode::BarnesHut) {
+        let pos_in = match &state.positions {
+            PositionsStorage::Owned { pos_a, pos_b } => {
+                if state.a_is_in { pos_a } else { pos_b }
+            }
+            PositionsStorage::Borrowed { .. } => unreachable!("owned path"),
+        };
+        state.octree.encode_build(&od.device, &mut enc, pos_in);
+    }
+    for step_i in 0..total_steps {
+        let dyn_offset = if per_step_params {
+            step_i * state.params_stride
+        } else {
+            0
+        };
+        state.encode_cached_step(&mut enc, dyn_offset);
         state.swap_position_buffers();
     }
+    od.queue.submit(Some(enc.finish()));
+    *step_index = step_index.wrapping_add(total_steps);
 }
 
 // ---------- Internal GPU state ----------------------------------------------
@@ -1535,9 +1541,26 @@ impl PositionsStorage {
     }
 }
 
+type BufferKey = (usize, u64);
+
+fn buffer_key(buf: &wgpu::Buffer) -> BufferKey {
+    (buf as *const wgpu::Buffer as usize, buf.size())
+}
+
+const INITIAL_PARAMS_SLOTS: u32 = 16;
+
+struct CachedPosBindGroups {
+    pos_a_key: BufferKey,
+    params_gen: u64,
+    // Indexed by `a_is_in as usize`: [0] = (pos_b -> pos_a), [1] = (pos_a -> pos_b).
+    force_g0: [wgpu::BindGroup; 2],
+    spring_g0: [wgpu::BindGroup; 2],
+}
+
 struct GpuState {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
+    spring_g0_bgl: wgpu::BindGroupLayout,
 
     positions: PositionsStorage,
     /// True while pos_a is the "in" and pos_b is the "out" buffer.
@@ -1545,54 +1568,36 @@ struct GpuState {
     velocities: wgpu::Buffer,
     edge_offsets: wgpu::Buffer,
     edge_neighbors: wgpu::Buffer,
-    /// Hub-aware (Tigr) virtual-vertex CSR + per-virtual spring partials.
-    /// Built once at GpuState init from `edge_offsets`/`edge_neighbors`. See
-    /// `HUB_THRESHOLD` and `spring_step` in shaders/force.wgsl.
-    /// Packed `node_to_virt_offsets` (length n+1) + `virt_real_idx`
-    /// (length n_virtual) — one storage binding instead of two so the
-    /// pipeline fits Chrome WebGPU's per-stage cap of 10. See the
-    /// matching layout note in `build_aux_buffers`.
     virt_csr_buf: wgpu::Buffer,
     virt_edge_offsets_buf: wgpu::Buffer,
-    spring_force_partial_buf: wgpu::Buffer,
+    _spring_force_partial_buf: wgpu::Buffer,
     n_virtual: u32,
-    spring_bind_group_layout: wgpu::BindGroupLayout,
+    force_spring_bgl: wgpu::BindGroupLayout,
     spring_pipeline: wgpu::ComputePipeline,
     params_buf: wgpu::Buffer,
-    /// CPU mirror of the per-node physics, i.e. of the `.w` slots of
-    /// `velocities` (inertia) and `positions` (charge) — there is no
-    /// dedicated buffer to read back from, and `set_node_physics` needs the
-    /// charges to mirror them into a caller-owned positions buffer.
+    params_stride: u32,
+    params_slots: u32,
+    params_gen: u64,
     node_physics_cpu: Vec<NodePhysics>,
-    /// CPU mirrors behind the packed edge physics: the per-directed-slot
-    /// values and the slot → undirected-edge ordinal map. The GPU copy
-    /// rides the odd word of each `edge_neighbors` slot pair.
     edge_physics_cpu: Vec<EdgePhysics>,
     slot_edge_ord: Vec<u32>,
-    /// Directed CSR slot count (`edge_physics_cpu.len()`).
     edge_slots: usize,
-    /// Per-node KE proxy = |vel|^2 written by the shader; CPU reads back
-    /// (small) for energy_threshold checks.
     energy_buf: wgpu::Buffer,
+    energy_max_buf: wgpu::Buffer,
     energy_staging: wgpu::Buffer,
-    /// Barnes-Hut octree storage (the OctNode array the force kernel walks).
-    /// Sized for ≤ 2N+16 slots; populated entirely on the GPU by
-    /// `octree.encode_build` (shaders/octree.wgsl), never CPU-side.
+    energy_reduce_bgl: wgpu::BindGroupLayout,
+    energy_reduce_pipeline: wgpu::ComputePipeline,
     oct_nodes_buf: wgpu::Buffer,
-    /// Group(1) BGL referenced by `force_step` whenever BH mode is
-    /// active. Bound in every mode (the shader has the binding declared,
-    /// so it must be present in the bind group) — the non-BH paths just
-    /// never read it.
     oct_bind_group_layout: wgpu::BindGroupLayout,
-    /// Octree node capacity (== oct_nodes length in nodes). Written into
-    /// `params.n_octree` in Barnes-Hut mode as the rope walk cap; the exact
-    /// GPU-computed node count lives in the octree's oct_aux[0].
     oct_capacity_nodes: u32,
-    /// Fully-GPU Barnes-Hut octree build (scratch buffers + pipelines).
-    /// Records its dispatches into the caller's encoder each BH call.
     octree: Octree,
-    /// Staging buffer for CPU readback. Only allocated in the owned path
-    /// and on-demand for the borrowed path's `read_back_positions`.
+    // Pre-created immutable bind groups (allocated once at init, reused every frame).
+    oct_bg: wgpu::BindGroup,
+    force_spring_bg: wgpu::BindGroup,
+    spring_g2_bg: wgpu::BindGroup,
+    empty_bg: wgpu::BindGroup,
+    energy_reduce_bg: wgpu::BindGroup,
+    cached_pos_bgs: Option<CachedPosBindGroups>,
     staging: Option<wgpu::Buffer>,
 
     n_nodes: u32,
@@ -1985,81 +1990,96 @@ fn precompute(graph: &Graph, seed_mode: &SeedMode, spring_len: f32) -> PreComput
 struct ForcePipelines {
     force_step: wgpu::ComputePipeline,
     force_bgl: wgpu::BindGroupLayout,
-    /// Group(1) for force_step: the octree storage buffer. Bound in every
-    /// repulsion mode (WGSL requires every declared binding to be
-    /// present); the non-BH paths simply don't touch it.
     oct_bgl: wgpu::BindGroupLayout,
-    /// Group(2): hub-aware (Tigr) virtual-vertex CSR + per-virtual spring
-    /// partials. Bound by both `spring_step` and `force_step`.
-    spring_bgl: wgpu::BindGroupLayout,
-    /// Standalone hub-aware spring kernel (one thread per virtual vertex).
+    force_spring_bgl: wgpu::BindGroupLayout,
     spring_step: wgpu::ComputePipeline,
+    spring_g0_bgl: wgpu::BindGroupLayout,
+    empty_bgl: wgpu::BindGroupLayout,
+    spring_g2_bgl: wgpu::BindGroupLayout,
+    energy_reduce: wgpu::ComputePipeline,
+    energy_reduce_bgl: wgpu::BindGroupLayout,
 }
 
-/// Group(0) of the shared force pipeline layout: positions in/out,
-/// velocities, the CSR pair, the params uniform and the energy probe. The
-/// per-node physics lives in the `.w` of positions/velocities and the
-/// per-edge physics in the odd word of each `edge_neighbors` slot, so no
-/// binding is spent on either.
-fn force_group0_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
+fn dynamic_uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: std::num::NonZeroU64::new(
+                std::mem::size_of::<SimParamsRaw>() as u64,
+            ),
+        },
+        count: None,
+    }
+}
+
+/// Group(0) of `force_step`: omits `edge_neighbors` (only used by `spring_step`).
+fn force_group0_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     [
         storage_entry(0, true),
         storage_entry(1, false),
         storage_entry(2, false),
         storage_entry(3, true),
-        storage_entry(4, true),
-        wgpu::BindGroupLayoutEntry {
-            binding: 5,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        },
+        dynamic_uniform_entry(5),
         storage_entry(6, false),
     ]
 }
 
-/// Group(1): the Barnes-Hut octree array. We omit the params/bbox bindings
-/// (only used by the v2 GPU build kernels) — force_step doesn't reference
-/// them, so leaving them out of the BGL keeps the layout minimal.
-fn oct_group1_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
-    [storage_entry(1, true)] // oct_nodes (read-only in force_step)
-}
-
-/// Group(2): hub-aware (Tigr) virtual-vertex CSR + per-virtual spring
-/// partials. Bound by both `spring_step` (writes partials) and
-/// `force_step` (reads).
-fn spring_group2_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
-    // virt_csr packs `node_to_virt_offsets` (length n+1) followed by
-    // `virt_real_idx` (length n_virtual). Saves one storage-binding slot vs
-    // the previous separate buffers, keeping the per-stage count at the cap.
+/// Group(1) of `force_step`: octree nodes + Morton-sorted body IDs.
+fn oct_group1_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
     [
-        storage_entry(0, true),  // virt_csr (read)
-        storage_entry(1, true),  // virt_edge_offsets (read)
-        storage_entry(2, false), // spring_force_partial (rw)
+        storage_entry(1, true), // oct_nodes
+        storage_entry(2, true), // oct_sorted_ids
     ]
 }
 
-/// Storage buffers the shared force pipeline layout binds for the compute
-/// stage, summed over groups 0..2. Chrome's WebGPU runtime rejects
-/// `create_pipeline_layout` above 10, which is what "The number of storage
-/// buffers (N) in the Compute stage exceeds the maximum per-stage limit"
-/// reports — so this is the number the whole layout has to keep at or
-/// under. Counted from the entry lists so the regression test cannot drift
-/// from the real layout.
+/// Group(2) of `force_step`: omits `virt_edge_offsets` (only used by `spring_step`).
+fn force_spring_group2_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+    [
+        storage_entry(0, true),  // virt_csr
+        storage_entry(2, false), // spring_force_partial
+    ]
+}
+
+/// Group(0) of `spring_step`: positions, packed CSR edges, dynamic params.
+fn spring_group0_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+    [
+        storage_entry(0, true),
+        storage_entry(4, true),
+        dynamic_uniform_entry(5),
+    ]
+}
+
+/// Group(2) of `spring_step`: virtual-vertex CSR + partial spring forces.
+fn spring_group2_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+    [
+        storage_entry(0, true),
+        storage_entry(1, true),
+        storage_entry(2, false),
+    ]
+}
+
+/// Group(0) of `energy_reduce`: params, per-node energy, 4-byte atomic max.
+fn energy_reduce_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+    [
+        uniform_entry(5),
+        storage_entry(6, false),
+        storage_entry(7, false),
+    ]
+}
+
+/// Max storage buffers bound by any compute pipeline in `force.wgsl`.
+/// Chrome WebGPU rejects `create_pipeline_layout` above 10.
 #[cfg(test)]
 fn compute_stage_storage_buffers() -> u32 {
-    let groups = [
-        force_group0_entries().len(),
-        oct_group1_entries().len(),
-        spring_group2_entries().len(),
-    ];
-    // Group 0's binding 5 is the params uniform; everything else in the
-    // three lists is storage.
-    (groups.iter().sum::<usize>() - 1) as u32
+    let force_storage = (force_group0_entries().len() - 1)
+        + oct_group1_entries().len()
+        + force_spring_group2_entries().len();
+    let spring_storage = (spring_group0_entries().len() - 1) + spring_group2_entries().len();
+    let reduce_storage = energy_reduce_entries().len() - 1;
+    force_storage.max(spring_storage).max(reduce_storage) as u32
 }
 
 fn build_pipeline(device: &wgpu::Device) -> ForcePipelines {
@@ -2069,60 +2089,75 @@ fn build_pipeline(device: &wgpu::Device) -> ForcePipelines {
             "shaders/force.wgsl"
         ))),
     });
-    let bgl_entries = force_group0_entries();
-    let bind_group_layout = device.create_bind_group_layout(
-        &wgpu::BindGroupLayoutDescriptor {
-            label: Some("gpu_force_bgl"),
-            entries: &bgl_entries,
-        },
-    );
-
-    // Group 1: octree storage. Single read-only storage buffer at @binding(1)
-    // matching `oct_nodes` in force.wgsl. We omit the params/bbox bindings
-    // (only used by the v2 GPU build kernels) — force_step doesn't reference
-    // them, so leaving them out of the BGL keeps the layout minimal.
-    let oct_bgl_entries = oct_group1_entries();
+    let force_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gpu_force_bgl"),
+        entries: &force_group0_entries(),
+    });
     let oct_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("gpu_force_octree_bgl"),
-        entries: &oct_bgl_entries,
+        entries: &oct_group1_entries(),
     });
-
-    // Group 2: hub-aware virtual-vertex CSR + per-virtual spring partials.
-    // Bound by both `spring_step` (writes partials) and `force_step` (reads).
-    let spring_bgl_entries = spring_group2_entries();
-    let spring_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let force_spring_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gpu_force_spring_gather_bgl"),
+        entries: &force_spring_group2_entries(),
+    });
+    let spring_g0_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gpu_spring_g0_bgl"),
+        entries: &spring_group0_entries(),
+    });
+    let empty_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gpu_spring_empty_g1_bgl"),
+        entries: &[],
+    });
+    let spring_g2_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("gpu_force_spring_bgl"),
-        entries: &spring_bgl_entries,
+        entries: &spring_group2_entries(),
+    });
+    let energy_reduce_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gpu_energy_reduce_bgl"),
+        entries: &energy_reduce_entries(),
     });
 
-    // Both kernels share one layout: group 0 = main, group 1 = octree,
-    // group 2 = hub-aware spring partials.
-    let pipeline_layout = device.create_pipeline_layout(
-        &wgpu::PipelineLayoutDescriptor {
-            label: Some("gpu_force_pl"),
-            bind_group_layouts: &[&bind_group_layout, &oct_bgl, &spring_bgl],
-            push_constant_ranges: &[],
-        },
-    );
-    let mk = |name: &'static str| {
+    let force_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("gpu_force_pl"),
+        bind_group_layouts: &[&force_bgl, &oct_bgl, &force_spring_bgl],
+        push_constant_ranges: &[],
+    });
+    let spring_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("gpu_spring_pl"),
+        bind_group_layouts: &[&spring_g0_bgl, &empty_bgl, &spring_g2_bgl],
+        push_constant_ranges: &[],
+    });
+    let reduce_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("gpu_energy_reduce_pl"),
+        bind_group_layouts: &[&energy_reduce_bgl],
+        push_constant_ranges: &[],
+    });
+    let mk = |name: &'static str, pl: &wgpu::PipelineLayout| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(name),
-            layout: Some(&pipeline_layout),
+            layout: Some(pl),
             module: &shader,
             entry_point: Some(name),
             compilation_options: Default::default(),
             cache: None,
         })
     };
-    let force_step = mk("force_step");
-    let spring_step = mk("spring_step");
+    let force_step = mk("force_step", &force_pl);
+    let spring_step = mk("spring_step", &spring_pl);
+    let energy_reduce = mk("energy_reduce", &reduce_pl);
 
     ForcePipelines {
         force_step,
-        force_bgl: bind_group_layout,
+        force_bgl,
         oct_bgl,
-        spring_bgl,
+        force_spring_bgl,
         spring_step,
+        spring_g0_bgl,
+        empty_bgl,
+        spring_g2_bgl,
+        energy_reduce,
+        energy_reduce_bgl,
     }
 }
 
@@ -2175,10 +2210,48 @@ impl GpuState {
     ) -> Self {
         let oct_capacity_nodes =
             (aux.oct_nodes_capacity / std::mem::size_of::<OctNodeRaw>() as u64) as u32;
-        let octree = Octree::new(device, pc.n_nodes, oct_capacity_nodes);
+        let octree = Octree::new(device, pc.n_nodes, oct_capacity_nodes, &aux.oct_nodes);
+        let oct_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_force_oct_bg"),
+            layout: &pipelines.oct_bgl,
+            entries: &[
+                buf_entry(1, &aux.oct_nodes),
+                buf_entry(2, &octree.ids_a),
+            ],
+        });
+        let force_spring_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_force_spring_gather_bg"),
+            layout: &pipelines.force_spring_bgl,
+            entries: &[
+                buf_entry(0, &aux.virt_csr),
+                buf_entry(2, &aux.spring_force_partial),
+            ],
+        });
+        let spring_g2_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_force_spring_bg"),
+            layout: &pipelines.spring_g2_bgl,
+            entries: &[
+                buf_entry(0, &aux.virt_csr),
+                buf_entry(1, &aux.virt_edge_offsets),
+                buf_entry(2, &aux.spring_force_partial),
+            ],
+        });
+        let empty_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_spring_empty_g1_bg"),
+            layout: &pipelines.empty_bgl,
+            entries: &[],
+        });
+        let energy_reduce_bg = make_energy_reduce_bg(
+            device,
+            &pipelines.energy_reduce_bgl,
+            &aux.params,
+            &aux.energy,
+            &aux.energy_max,
+        );
         Self {
             pipeline: pipelines.force_step,
             bind_group_layout: pipelines.force_bgl,
+            spring_g0_bgl: pipelines.spring_g0_bgl,
             positions,
             a_is_in: true,
             velocities: aux.vel,
@@ -2186,21 +2259,33 @@ impl GpuState {
             edge_neighbors: aux.neigh,
             virt_csr_buf: aux.virt_csr,
             virt_edge_offsets_buf: aux.virt_edge_offsets,
-            spring_force_partial_buf: aux.spring_force_partial,
+            _spring_force_partial_buf: aux.spring_force_partial,
             n_virtual: aux.n_virtual,
-            spring_bind_group_layout: pipelines.spring_bgl,
+            force_spring_bgl: pipelines.force_spring_bgl,
             spring_pipeline: pipelines.spring_step,
             params_buf: aux.params,
+            params_stride: aux.params_stride,
+            params_slots: aux.params_slots,
+            params_gen: 0,
             node_physics_cpu: pc.node_physics,
             edge_slots: pc.edge_physics.len(),
             edge_physics_cpu: pc.edge_physics,
             slot_edge_ord: pc.slot_edge_ord,
             energy_buf: aux.energy,
+            energy_max_buf: aux.energy_max,
             energy_staging: aux.energy_staging,
+            energy_reduce_bgl: pipelines.energy_reduce_bgl,
+            energy_reduce_pipeline: pipelines.energy_reduce,
             oct_nodes_buf: aux.oct_nodes,
             oct_bind_group_layout: pipelines.oct_bgl,
             oct_capacity_nodes,
             octree,
+            oct_bg,
+            force_spring_bg,
+            spring_g2_bg,
+            empty_bg,
+            energy_reduce_bg,
+            cached_pos_bgs: None,
             staging,
             n_nodes: pc.n_nodes,
             n_edges: pc.n_edges,
@@ -2273,7 +2358,7 @@ impl GpuState {
             &self.pipeline,
             &self.bind_group_layout,
             &self.oct_bind_group_layout,
-            &self.spring_bind_group_layout,
+            &self.force_spring_bgl,
             &self.oct_nodes_buf,
             fine_pos,
             &self.edge_offsets,
@@ -2307,7 +2392,7 @@ impl GpuState {
             &self.pipeline,
             &self.bind_group_layout,
             &self.oct_bind_group_layout,
-            &self.spring_bind_group_layout,
+            &self.force_spring_bgl,
             &self.oct_nodes_buf,
             pos_a,
             &self.edge_offsets,
@@ -2321,8 +2406,8 @@ impl GpuState {
         self.multilevel = Some(ml);
     }
 
-    fn write_params(&self, queue: &wgpu::Queue, opts: &GpuForceOptions, step_index: u32) {
-        let raw = SimParamsRaw {
+    fn build_params_raw(&self, opts: &GpuForceOptions, step_index: u32) -> SimParamsRaw {
+        SimParamsRaw {
             repulsion: opts.repulsion,
             spring_k: opts.spring_k,
             spring_len: opts.spring_len,
@@ -2337,9 +2422,6 @@ impl GpuState {
             repulsion_radius: opts.repulsion_radius,
             repulsion_mode: opts.repulsion_mode.as_u32(),
             bh_theta: opts.theta.clamp(0.1, 2.0),
-            // Rope walk cap for the force kernel. In BH mode this is the
-            // octree node capacity (a static upper bound); the rope always
-            // terminates at OCT_END within the exact GPU-computed count.
             n_octree: match opts.repulsion_mode {
                 RepulsionMode::BarnesHut => self.oct_capacity_nodes,
                 _ => 0,
@@ -2351,8 +2433,55 @@ impl GpuState {
             tfdp_beta: opts.tfdp_beta.max(0.0),
             tfdp_gamma: opts.tfdp_gamma.max(0.5),
             tfdp_k: opts.tfdp_k.max(0.0),
+        }
+    }
+
+    /// Write all uniform slots needed for a `steps`-long batch in one `write_buffer`
+    /// call. Only `NegativeSampling` reads `step_index`; other modes write 1 slot.
+    fn write_params_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        opts: &GpuForceOptions,
+        start_step_index: u32,
+        steps: u32,
+    ) {
+        let slots_needed = if matches!(opts.repulsion_mode, RepulsionMode::NegativeSampling) {
+            steps.max(1)
+        } else {
+            1
         };
-        queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&raw));
+        if slots_needed > self.params_slots {
+            self.params_slots = slots_needed.next_power_of_two();
+            self.params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sim_params"),
+                size: self.params_slots as u64 * self.params_stride as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.params_gen = self.params_gen.wrapping_add(1);
+            self.energy_reduce_bg = make_energy_reduce_bg(
+                device,
+                &self.energy_reduce_bgl,
+                &self.params_buf,
+                &self.energy_buf,
+                &self.energy_max_buf,
+            );
+        }
+        if slots_needed == 1 {
+            let raw = self.build_params_raw(opts, start_step_index);
+            queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&raw));
+            return;
+        }
+        let stride = self.params_stride as usize;
+        let raw_size = std::mem::size_of::<SimParamsRaw>();
+        let mut buf = vec![0u8; slots_needed as usize * stride];
+        for s in 0..slots_needed {
+            let raw = self.build_params_raw(opts, start_step_index.wrapping_add(s));
+            let off = s as usize * stride;
+            buf[off..off + raw_size].copy_from_slice(bytemuck::bytes_of(&raw));
+        }
+        queue.write_buffer(&self.params_buf, 0, &buf);
     }
 
     /// Owned-mode "in/out" picker — both buffers live in PositionsStorage::Owned.
@@ -2367,21 +2496,18 @@ impl GpuState {
         }
     }
 
-    /// Borrowed-mode "in/out" picker. The shared buffer (pos_a) is supplied
-    /// by the caller; the internal pos_b lives in the state.
-    fn borrowed_in_out<'a>(
-        &'a self,
-        shared: &'a wgpu::Buffer,
-    ) -> (&'a wgpu::Buffer, &'a wgpu::Buffer) {
-        let pos_b = self.positions.pos_b();
-        if self.a_is_in {
-            (shared, pos_b)
-        } else {
-            (pos_b, shared)
+    fn params_binding_entry(&self) -> wgpu::BindGroupEntry<'_> {
+        wgpu::BindGroupEntry {
+            binding: 5,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &self.params_buf,
+                offset: 0,
+                size: std::num::NonZeroU64::new(std::mem::size_of::<SimParamsRaw>() as u64),
+            }),
         }
     }
 
-    fn make_bind_group(
+    fn make_force_g0_bg(
         &self,
         device: &wgpu::Device,
         pos_in: &wgpu::Buffer,
@@ -2395,85 +2521,110 @@ impl GpuState {
                 buf_entry(1, pos_out),
                 buf_entry(2, &self.velocities),
                 buf_entry(3, &self.edge_offsets),
-                buf_entry(4, &self.edge_neighbors),
-                buf_entry(5, &self.params_buf),
+                self.params_binding_entry(),
                 buf_entry(6, &self.energy_buf),
             ],
         })
     }
 
-    /// Direct dispatch — owns its own encoder and submits immediately.
-    /// Used by the legacy `run()` path (owned mode only).
-    fn dispatch_step_direct(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let (pos_in, pos_out) = self.owned_in_out();
-        let bind_group = self.make_bind_group(device, pos_in, pos_out);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("gpu_force_cmd"),
-        });
-        let oct_bg = self.make_oct_bind_group(device);
-        let spring_bg = self.make_spring_bind_group(device);
-        self.encode_spring_step(&mut encoder, &bind_group, &oct_bg, &spring_bg);
-        self.encode_compute(&mut encoder, &bind_group, &oct_bg, &spring_bg);
-        queue.submit(Some(encoder.finish()));
-    }
-
-    fn encode_compute(
+    fn make_spring_g0_bg(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        bind_group: &wgpu::BindGroup,
-        oct_bg: &wgpu::BindGroup,
-        spring_bg: &wgpu::BindGroup,
-    ) {
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("force_step_pass"),
-            timestamp_writes: None,
-        });
-        cpass.set_pipeline(&self.pipeline);
-        cpass.set_bind_group(0, bind_group, &[]);
-        cpass.set_bind_group(1, oct_bg, &[]);
-        cpass.set_bind_group(2, spring_bg, &[]);
-        dispatch_1d(&mut cpass, self.n_nodes);
-    }
-
-    fn make_oct_bind_group(&self, device: &wgpu::Device) -> wgpu::BindGroup {
+        device: &wgpu::Device,
+        pos_in: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gpu_force_oct_bg"),
-            layout: &self.oct_bind_group_layout,
-            entries: &[buf_entry(1, &self.oct_nodes_buf)],
-        })
-    }
-
-    fn make_spring_bind_group(&self, device: &wgpu::Device) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gpu_force_spring_bg"),
-            layout: &self.spring_bind_group_layout,
+            label: Some("gpu_spring_g0_bg"),
+            layout: &self.spring_g0_bgl,
             entries: &[
-                buf_entry(0, &self.virt_csr_buf),
-                buf_entry(1, &self.virt_edge_offsets_buf),
-                buf_entry(2, &self.spring_force_partial_buf),
+                buf_entry(0, pos_in),
+                buf_entry(4, &self.edge_neighbors),
+                self.params_binding_entry(),
             ],
         })
     }
 
-    /// Record the hub-aware spring kernel — one thread per virtual vertex,
-    /// writing per-virtual partials into `spring_force_partial`. Must run
-    /// before `force_step` (which gathers the partials).
-    fn encode_spring_step(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        bind_group: &wgpu::BindGroup,
-        oct_bg: &wgpu::BindGroup,
-        spring_bg: &wgpu::BindGroup,
-    ) {
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("spring_step_pass"),
-            timestamp_writes: None,
+    fn ensure_pos_bind_groups(&mut self, device: &wgpu::Device, pos_a: &wgpu::Buffer) {
+        let key = buffer_key(pos_a);
+        let hit = self
+            .cached_pos_bgs
+            .as_ref()
+            .is_some_and(|c| c.pos_a_key == key && c.params_gen == self.params_gen);
+        if hit {
+            return;
+        }
+        let pos_b = self.positions.pos_b();
+        let force_b_to_a = self.make_force_g0_bg(device, pos_b, pos_a);
+        let force_a_to_b = self.make_force_g0_bg(device, pos_a, pos_b);
+        let spring_b = self.make_spring_g0_bg(device, pos_b);
+        let spring_a = self.make_spring_g0_bg(device, pos_a);
+        self.cached_pos_bgs = Some(CachedPosBindGroups {
+            pos_a_key: key,
+            params_gen: self.params_gen,
+            force_g0: [force_b_to_a, force_a_to_b],
+            spring_g0: [spring_b, spring_a],
         });
-        cpass.set_pipeline(&self.spring_pipeline);
-        cpass.set_bind_group(0, bind_group, &[]);
-        cpass.set_bind_group(1, oct_bg, &[]);
-        cpass.set_bind_group(2, spring_bg, &[]);
-        dispatch_1d(&mut cpass, self.n_virtual);
+    }
+
+    fn ensure_borrowed_bind_groups(&mut self, device: &wgpu::Device, shared: &wgpu::Buffer) {
+        self.ensure_pos_bind_groups(device, shared);
+    }
+
+    fn ensure_owned_bind_groups(&mut self, device: &wgpu::Device) {
+        let key = match &self.positions {
+            PositionsStorage::Owned { pos_a, .. } => buffer_key(pos_a),
+            PositionsStorage::Borrowed { .. } => panic!("ensure_owned_bind_groups on borrowed"),
+        };
+        let hit = self
+            .cached_pos_bgs
+            .as_ref()
+            .is_some_and(|c| c.pos_a_key == key && c.params_gen == self.params_gen);
+        if hit {
+            return;
+        }
+        let PositionsStorage::Owned { pos_a, pos_b } = &self.positions else {
+            unreachable!()
+        };
+        let force_b_to_a = self.make_force_g0_bg(device, pos_b, pos_a);
+        let force_a_to_b = self.make_force_g0_bg(device, pos_a, pos_b);
+        let spring_b = self.make_spring_g0_bg(device, pos_b);
+        let spring_a = self.make_spring_g0_bg(device, pos_a);
+        self.cached_pos_bgs = Some(CachedPosBindGroups {
+            pos_a_key: key,
+            params_gen: self.params_gen,
+            force_g0: [force_b_to_a, force_a_to_b],
+            spring_g0: [spring_b, spring_a],
+        });
+    }
+
+    /// Encode one `spring_step` + `force_step` pair using cached bind groups.
+    fn encode_cached_step(&self, encoder: &mut wgpu::CommandEncoder, dyn_offset: u32) {
+        let cache = self
+            .cached_pos_bgs
+            .as_ref()
+            .expect("ensure_*_bind_groups must be called before encode_cached_step");
+        let slot = self.a_is_in as usize;
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("spring_step_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.spring_pipeline);
+            cpass.set_bind_group(0, &cache.spring_g0[slot], &[dyn_offset]);
+            cpass.set_bind_group(1, &self.empty_bg, &[]);
+            cpass.set_bind_group(2, &self.spring_g2_bg, &[]);
+            dispatch_1d(&mut cpass, self.n_virtual);
+        }
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("force_step_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.pipeline);
+            cpass.set_bind_group(0, &cache.force_g0[slot], &[dyn_offset]);
+            cpass.set_bind_group(1, &self.oct_bg, &[]);
+            cpass.set_bind_group(2, &self.force_spring_bg, &[]);
+            dispatch_1d(&mut cpass, self.n_nodes);
+        }
     }
 
     fn swap_position_buffers(&mut self) {
@@ -2514,24 +2665,18 @@ impl GpuState {
         if !map_succeeded {
             return None;
         }
-        // Map succeeded — guarded by the variant we just matched. The lock
-        // is dropped, so it's safe to enter wgpu again. The staging buffer
-        // is mapped; read, reduce, unmap.
+        // Read the single GPU-reduced f32 (4 bytes), then unmap.
         let max = {
             let slice = self.energy_staging.slice(..);
             let view = slice.get_mapped_range();
-            let floats: &[f32] = bytemuck::cast_slice(&view);
-            let n = (self.n_nodes as usize).min(floats.len());
-            let mut m = 0.0f32;
-            for &v in &floats[..n] {
-                if v.is_finite() && v > m {
-                    m = v;
-                }
-            }
-            // Drop the view BEFORE unmap — wgpu requires no outstanding
-            // mapped ranges when unmap is called.
+            let bits = if view.len() >= 4 {
+                u32::from_le_bytes([view[0], view[1], view[2], view[3]])
+            } else {
+                0
+            };
             drop(view);
-            m
+            let v = f32::from_bits(bits);
+            if v.is_finite() && v > 0.0 { v } else { 0.0 }
         };
         self.energy_staging.unmap();
         // Now that wgpu state is clean, flip back to Idle so the next
@@ -2542,31 +2687,22 @@ impl GpuState {
         Some(max)
     }
 
-    /// Record `energy_buf -> energy_staging` copy and schedule the
-    /// non-blocking map_async. Safe to call only when state is Idle —
-    /// remapping a buffer that's still mapped panics in wgpu. Caller is
-    /// responsible for that check.
-    fn schedule_energy_copy(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        let n_bytes = (self.n_nodes as u64) * 4;
-        if n_bytes == 0 {
+    /// Reduce `energy_buf` to 1 f32 on the GPU and copy 4 bytes to `energy_staging`.
+    fn schedule_energy_copy(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.n_nodes == 0 {
             return;
         }
-        encoder.copy_buffer_to_buffer(
-            &self.energy_buf,
-            0,
-            &self.energy_staging,
-            0,
-            n_bytes,
-        );
-        // Park in CopyScheduled. We can't issue `map_async` here because
-        // the encoder hasn't been submitted yet — on WASM the resulting
-        // map happens immediately and that races the not-yet-submitted
-        // copy ("Buffer used in submit while mapped"). The next
-        // step_with_encoder entry sees CopyScheduled, knows the copy has
-        // since been submitted by eframe, and issues the map_async then.
+        encoder.clear_buffer(&self.energy_max_buf, 0, Some(4));
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("energy_reduce_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.energy_reduce_pipeline);
+            cpass.set_bind_group(0, &self.energy_reduce_bg, &[]);
+            dispatch_1d(&mut cpass, self.n_nodes);
+        }
+        encoder.copy_buffer_to_buffer(&self.energy_max_buf, 0, &self.energy_staging, 0, 4);
         if let Ok(mut g) = self.energy_readback.lock() {
             *g = EnergyReadback::CopyScheduled;
         }
@@ -2667,6 +2803,31 @@ impl GpuState {
     }
 }
 
+fn make_energy_reduce_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    params: &wgpu::Buffer,
+    energy: &wgpu::Buffer,
+    energy_max: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gpu_energy_reduce_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: params,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(std::mem::size_of::<SimParamsRaw>() as u64),
+                }),
+            },
+            buf_entry(6, energy),
+            buf_entry(7, energy_max),
+        ],
+    })
+}
+
 struct AuxBuffers {
     vel: wgpu::Buffer,
     off: wgpu::Buffer,
@@ -2678,7 +2839,10 @@ struct AuxBuffers {
     spring_force_partial: wgpu::Buffer,
     n_virtual: u32,
     params: wgpu::Buffer,
+    params_stride: u32,
+    params_slots: u32,
     energy: wgpu::Buffer,
+    energy_max: wgpu::Buffer,
     energy_staging: wgpu::Buffer,
     oct_nodes: wgpu::Buffer,
     oct_nodes_capacity: u64,
@@ -2736,9 +2900,13 @@ fn build_aux_buffers(device: &wgpu::Device, pc: &PreCompute) -> AuxBuffers {
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
+    let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
+    let params_stride =
+        (std::mem::size_of::<SimParamsRaw>() as u32).div_ceil(align) * align;
+    let params_slots = INITIAL_PARAMS_SLOTS;
     let params = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sim_params"),
-        size: std::mem::size_of::<SimParamsRaw>() as u64,
+        size: params_slots as u64 * params_stride as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -2747,12 +2915,20 @@ fn build_aux_buffers(device: &wgpu::Device, pc: &PreCompute) -> AuxBuffers {
     let energy = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("energy"),
         size: energy_size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let energy_max = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("energy_max"),
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let energy_staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("energy_staging"),
-        size: energy_size,
+        size: 4,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -2779,7 +2955,10 @@ fn build_aux_buffers(device: &wgpu::Device, pc: &PreCompute) -> AuxBuffers {
         spring_force_partial,
         n_virtual: pc.n_virtual,
         params,
+        params_stride,
+        params_slots,
         energy,
+        energy_max,
         energy_staging,
         oct_nodes,
         oct_nodes_capacity,
@@ -3048,54 +3227,174 @@ fn oct_pass(
     cp.dispatch_workgroups(x, y, 1);
 }
 
-/// Fully-GPU Barnes-Hut octree build. Owns every scratch buffer and pipeline
-/// (allocated once at construction) and records its dispatches into a
-/// caller-supplied encoder each Barnes-Hut call. See shaders/octree.wgsl.
+/// One level of a multi-level parallel Blelloch exclusive scan.
+struct ScanLevel {
+    len: u32,
+    _block_sums: wgpu::Buffer,
+    _dims_buf: wgpu::Buffer,
+    bg_data: wgpu::BindGroup,
+    bg_dims: wgpu::BindGroup,
+}
+
+/// Pre-allocated multi-level parallel scan plan (64-wide Blelloch per level).
+/// Chains levels until the top level fits in one workgroup, then unwinds via fixup.
+struct ScanPlan {
+    levels: Vec<ScanLevel>,
+}
+
+impl ScanPlan {
+    fn new(
+        device: &wgpu::Device,
+        root_buf: &wgpu::Buffer,
+        len: u32,
+        elem_bytes: u64,
+        bgl_scan: &wgpu::BindGroupLayout,
+        bgl_dims: &wgpu::BindGroupLayout,
+        bindings: (u32, u32),
+    ) -> Self {
+        let (data_binding, bs_binding) = bindings;
+        // Compute level lengths until nblocks == 1 (fits in one 64-lane workgroup).
+        let mut level_lens = Vec::new();
+        let mut cur_len = len.max(1);
+        loop {
+            let nblocks = cur_len.div_ceil(WORKGROUP_SIZE);
+            level_lens.push((cur_len, nblocks));
+            if nblocks <= 1 {
+                break;
+            }
+            cur_len = nblocks;
+        }
+        let bs_bufs: Vec<wgpu::Buffer> = level_lens
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, nblocks))| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("oct_scan_bs_l{i}")),
+                    size: (nblocks as u64 * elem_bytes).max(4),
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        let dims_bufs: Vec<wgpu::Buffer> = level_lens
+            .iter()
+            .enumerate()
+            .map(|(i, &(l, nblocks))| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&format!("oct_scan_dims_l{i}")),
+                    contents: bytemuck::bytes_of(&ScanDimsRaw {
+                        len: l,
+                        nblocks,
+                        _pad0: 0,
+                        _pad1: 0,
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            })
+            .collect();
+        let mut bg_data_list = Vec::with_capacity(level_lens.len());
+        let mut bg_dims_list = Vec::with_capacity(level_lens.len());
+        for i in 0..level_lens.len() {
+            let data_buf = if i == 0 { root_buf } else { &bs_bufs[i - 1] };
+            bg_data_list.push(oct_bg(
+                device,
+                bgl_scan,
+                &[buf_entry(data_binding, data_buf), buf_entry(bs_binding, &bs_bufs[i])],
+            ));
+            bg_dims_list.push(oct_bg(device, bgl_dims, &[buf_entry(1, &dims_bufs[i])]));
+        }
+        let levels = level_lens
+            .into_iter()
+            .zip(bs_bufs)
+            .zip(dims_bufs)
+            .zip(bg_data_list)
+            .zip(bg_dims_list)
+            .map(|(((((l, _), _block_sums), _dims_buf), bg_data), bg_dims)| ScanLevel {
+                len: l,
+                _block_sums,
+                _dims_buf,
+                bg_data,
+                bg_dims,
+            })
+            .collect();
+        Self { levels }
+    }
+
+    fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        p_local: &wgpu::ComputePipeline,
+        p_fixup: &wgpu::ComputePipeline,
+    ) {
+        for lvl in &self.levels {
+            let (x, y) = dispatch_grid(lvl.len);
+            oct_pass(encoder, p_local, &lvl.bg_data, &lvl.bg_dims, x, y);
+        }
+        for lvl in self.levels[..self.levels.len().saturating_sub(1)]
+            .iter()
+            .rev()
+        {
+            let (x, y) = dispatch_grid(lvl.len);
+            oct_pass(encoder, p_fixup, &lvl.bg_data, &lvl.bg_dims, x, y);
+        }
+    }
+}
+
+struct CachedOctPosBgs {
+    key: BufferKey,
+    bg_bbox_reduce: wgpu::BindGroup,
+    bg_morton: wgpu::BindGroup,
+    bg_com: wgpu::BindGroup,
+}
+
+/// Fully-GPU Barnes-Hut octree build. Owns scratch buffers, pipelines, and
+/// pre-built bind groups (allocated once at construction). See shaders/octree.wgsl.
 struct Octree {
-    // Dispatch extents (body count, histogram length, n+1).
     n: u32,
-    hist_len: u32,
     p1: u32,
 
-    // Scratch buffers.
+    // Scratch buffers kept alive for bind groups and force_step (`ids_a`).
     bbox: wgpu::Buffer,
     world: wgpu::Buffer,
     keys_a: wgpu::Buffer,
-    keys_b: wgpu::Buffer,
+    _keys_b: wgpu::Buffer,
     ids_a: wgpu::Buffer,
-    ids_b: wgpu::Buffer,
-    histogram: wgpu::Buffer,
+    _ids_b: wgpu::Buffer,
+    _histogram: wgpu::Buffer,
     com_prefix: wgpu::Buffer,
-    flags: wgpu::Buffer,
-    node_base: wgpu::Buffer,
-    /// [0] = node count; [1 + i] = sorted rank of real body i. Readable by
-    /// tests; not bound into force_step (Chrome per-stage buffer budget).
+    _flags: wgpu::Buffer,
+    _node_base: wgpu::Buffer,
+    #[cfg(test)]
     oct_aux: wgpu::Buffer,
-    block_sums_u32: wgpu::Buffer,
-    block_sums_v4: wgpu::Buffer,
-    params_buf: wgpu::Buffer,
-    dims_hist_buf: wgpu::Buffer,
-    dims_p1_buf: wgpu::Buffer,
+    _params_buf: wgpu::Buffer,
 
-    // Group-1 bind group layouts.
-    bgl_params: wgpu::BindGroupLayout,
-    bgl_dims: wgpu::BindGroupLayout,
-    // Group-0 bind group layouts (one per kernel binding-set).
-    bgl_bbox_clear: wgpu::BindGroupLayout,
+    // Layouts needed to rebuild the 3 `pos_in`-dependent bind groups on buffer change.
     bgl_bbox_reduce: wgpu::BindGroupLayout,
-    bgl_bbox_finalize: wgpu::BindGroupLayout,
     bgl_morton: wgpu::BindGroupLayout,
-    bgl_histogram: wgpu::BindGroupLayout,
-    bgl_scatter: wgpu::BindGroupLayout,
-    bgl_scan_u32: wgpu::BindGroupLayout,
-    bgl_scan_serial_u32: wgpu::BindGroupLayout,
-    bgl_scan_v4: wgpu::BindGroupLayout,
-    bgl_scan_serial_v4: wgpu::BindGroupLayout,
     bgl_com: wgpu::BindGroupLayout,
-    bgl_flags: wgpu::BindGroupLayout,
-    bgl_ncount: wgpu::BindGroupLayout,
-    bgl_emit: wgpu::BindGroupLayout,
-    bgl_aux: wgpu::BindGroupLayout,
+
+    // Pre-created static bind groups.
+    bg_params: wgpu::BindGroup,
+    bg_bbox_clear: wgpu::BindGroup,
+    bg_bbox_finalize: wgpu::BindGroup,
+    bg_hist_a: wgpu::BindGroup,
+    bg_hist_b: wgpu::BindGroup,
+    bg_scatter_ab: wgpu::BindGroup,
+    bg_scatter_ba: wgpu::BindGroup,
+    bg_flags: wgpu::BindGroup,
+    bg_ncount: wgpu::BindGroup,
+    bg_emit: wgpu::BindGroup,
+    #[cfg(test)]
+    bg_aux: wgpu::BindGroup,
+
+    // 2-slot cache for `pos_in`-dependent bind groups (covers ping-pong pos_a / pos_b).
+    pos_bgs_cache: [Option<CachedOctPosBgs>; 2],
+    pos_cache_next_evict: usize,
+
+    // Pre-allocated multi-level parallel scan plans.
+    scan_hist: ScanPlan,
+    scan_com: ScanPlan,
+    scan_nb: ScanPlan,
 
     // Pipelines.
     p_bbox_clear: wgpu::ComputePipeline,
@@ -3105,27 +3404,23 @@ struct Octree {
     p_histogram: Vec<wgpu::ComputePipeline>,
     p_scatter: Vec<wgpu::ComputePipeline>,
     p_scan_local_u32: wgpu::ComputePipeline,
-    p_scan_serial_u32: wgpu::ComputePipeline,
     p_scan_fixup_u32: wgpu::ComputePipeline,
     p_scan_local_v4: wgpu::ComputePipeline,
-    p_scan_serial_v4: wgpu::ComputePipeline,
     p_scan_fixup_v4: wgpu::ComputePipeline,
     p_com: wgpu::ComputePipeline,
     p_flags: wgpu::ComputePipeline,
     p_ncount: wgpu::ComputePipeline,
     p_emit: wgpu::ComputePipeline,
+    #[cfg(test)]
     p_aux: wgpu::ComputePipeline,
 }
 
 impl Octree {
-    fn new(device: &wgpu::Device, n_nodes: u32, cap: u32) -> Self {
+    fn new(device: &wgpu::Device, n_nodes: u32, cap: u32, oct_nodes: &wgpu::Buffer) -> Self {
         let nn = n_nodes.max(1);
         let n_blocks = nn.div_ceil(WORKGROUP_SIZE);
         let hist_len = 16 * n_blocks;
-        let hist_blocks = hist_len.div_ceil(WORKGROUP_SIZE);
         let p1 = nn + 1;
-        let p1_blocks = p1.div_ceil(WORKGROUP_SIZE);
-        let bs_u32_len = hist_blocks.max(p1_blocks);
 
         let store = wgpu::BufferUsages::STORAGE;
         let mk = |label: &str, size: u64, usage: wgpu::BufferUsages| {
@@ -3148,9 +3443,8 @@ impl Octree {
         let com_prefix = mk("oct_com_prefix", p1 as u64 * v16, store);
         let flags = mk("oct_flags", nn as u64 * u4, store);
         let node_base = mk("oct_node_base", p1 as u64 * u4, store);
+        #[cfg(test)]
         let oct_aux = mk("oct_aux", p1 as u64 * u4, store | wgpu::BufferUsages::COPY_SRC);
-        let block_sums_u32 = mk("oct_block_sums_u32", bs_u32_len as u64 * u4, store);
-        let block_sums_v4 = mk("oct_block_sums_v4", p1_blocks as u64 * v16, store);
 
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("oct_params"),
@@ -3162,38 +3456,14 @@ impl Octree {
             }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let dims_hist_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("oct_dims_hist"),
-            contents: bytemuck::bytes_of(&ScanDimsRaw {
-                len: hist_len,
-                nblocks: hist_blocks,
-                _pad0: 0,
-                _pad1: 0,
-            }),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let dims_p1_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("oct_dims_p1"),
-            contents: bytemuck::bytes_of(&ScanDimsRaw {
-                len: p1,
-                nblocks: p1_blocks,
-                _pad0: 0,
-                _pad1: 0,
-            }),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("octree.wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/octree.wgsl"))),
         });
 
-        // Group-1 layouts.
         let bgl_params = oct_bgl(device, "oct_g1_params", &[uniform_entry(0)]);
         let bgl_dims = oct_bgl(device, "oct_g1_dims", &[uniform_entry(1)]);
-        // Group-0 layouts. positions_in (binding 0) is read-only; every other
-        // storage var is declared read_write in the shader, so their layout
-        // entries must be read_write too.
         let s = |b: u32| storage_entry(b, false);
         let sr = storage_entry(0, true);
         let bgl_bbox_clear = oct_bgl(device, "oct_bbox_clear", &[s(1)]);
@@ -3203,13 +3473,12 @@ impl Octree {
         let bgl_histogram = oct_bgl(device, "oct_histogram", &[s(3), s(7)]);
         let bgl_scatter = oct_bgl(device, "oct_scatter", &[s(3), s(4), s(5), s(6), s(7)]);
         let bgl_scan_u32 = oct_bgl(device, "oct_scan_u32", &[s(13), s(14)]);
-        let bgl_scan_serial_u32 = oct_bgl(device, "oct_scan_serial_u32", &[s(14)]);
         let bgl_scan_v4 = oct_bgl(device, "oct_scan_v4", &[s(15), s(16)]);
-        let bgl_scan_serial_v4 = oct_bgl(device, "oct_scan_serial_v4", &[s(16)]);
         let bgl_com = oct_bgl(device, "oct_com", &[storage_entry(0, true), s(5), s(8)]);
         let bgl_flags = oct_bgl(device, "oct_flags", &[s(3), s(9)]);
         let bgl_ncount = oct_bgl(device, "oct_ncount", &[s(9), s(10)]);
         let bgl_emit = oct_bgl(device, "oct_emit", &[s(2), s(3), s(5), s(8), s(9), s(10), s(11)]);
+        #[cfg(test)]
         let bgl_aux = oct_bgl(device, "oct_aux_bgl", &[s(5), s(10), s(12)]);
 
         let mk_pipe = |name: &str, g0: &wgpu::BindGroupLayout, g1: &wgpu::BindGroupLayout, shift: Option<u32>| {
@@ -3247,54 +3516,117 @@ impl Octree {
             p_scatter.push(mk_pipe("radix_scatter", &bgl_scatter, &bgl_params, Some(shift)));
         }
         let p_scan_local_u32 = mk_pipe("scan_local_u32", &bgl_scan_u32, &bgl_dims, None);
-        let p_scan_serial_u32 = mk_pipe("scan_serial_u32", &bgl_scan_serial_u32, &bgl_dims, None);
         let p_scan_fixup_u32 = mk_pipe("scan_fixup_u32", &bgl_scan_u32, &bgl_dims, None);
         let p_scan_local_v4 = mk_pipe("scan_local_v4", &bgl_scan_v4, &bgl_dims, None);
-        let p_scan_serial_v4 = mk_pipe("scan_serial_v4", &bgl_scan_serial_v4, &bgl_dims, None);
         let p_scan_fixup_v4 = mk_pipe("scan_fixup_v4", &bgl_scan_v4, &bgl_dims, None);
         let p_com = mk_pipe("com_input", &bgl_com, &bgl_params, None);
         let p_flags = mk_pipe("level_flags", &bgl_flags, &bgl_params, None);
         let p_ncount = mk_pipe("node_count", &bgl_ncount, &bgl_params, None);
         let p_emit = mk_pipe("node_emit", &bgl_emit, &bgl_params, None);
+        #[cfg(test)]
         let p_aux = mk_pipe("finalize_aux", &bgl_aux, &bgl_params, None);
+
+        // Pre-create all static bind groups once.
+        let bg_params = oct_bg(device, &bgl_params, &[buf_entry(0, &params_buf)]);
+        let bg_bbox_clear = oct_bg(device, &bgl_bbox_clear, &[buf_entry(1, &bbox)]);
+        let bg_bbox_finalize =
+            oct_bg(device, &bgl_bbox_finalize, &[buf_entry(1, &bbox), buf_entry(2, &world)]);
+        let bg_hist_a =
+            oct_bg(device, &bgl_histogram, &[buf_entry(3, &keys_a), buf_entry(7, &histogram)]);
+        let bg_hist_b =
+            oct_bg(device, &bgl_histogram, &[buf_entry(3, &keys_b), buf_entry(7, &histogram)]);
+        let bg_scatter_ab = oct_bg(
+            device,
+            &bgl_scatter,
+            &[
+                buf_entry(3, &keys_a),
+                buf_entry(4, &keys_b),
+                buf_entry(5, &ids_a),
+                buf_entry(6, &ids_b),
+                buf_entry(7, &histogram),
+            ],
+        );
+        let bg_scatter_ba = oct_bg(
+            device,
+            &bgl_scatter,
+            &[
+                buf_entry(3, &keys_b),
+                buf_entry(4, &keys_a),
+                buf_entry(5, &ids_b),
+                buf_entry(6, &ids_a),
+                buf_entry(7, &histogram),
+            ],
+        );
+        let bg_flags = oct_bg(device, &bgl_flags, &[buf_entry(3, &keys_a), buf_entry(9, &flags)]);
+        let bg_ncount =
+            oct_bg(device, &bgl_ncount, &[buf_entry(9, &flags), buf_entry(10, &node_base)]);
+        let bg_emit = oct_bg(
+            device,
+            &bgl_emit,
+            &[
+                buf_entry(2, &world),
+                buf_entry(3, &keys_a),
+                buf_entry(5, &ids_a),
+                buf_entry(8, &com_prefix),
+                buf_entry(9, &flags),
+                buf_entry(10, &node_base),
+                buf_entry(11, oct_nodes),
+            ],
+        );
+        #[cfg(test)]
+        let bg_aux = oct_bg(
+            device,
+            &bgl_aux,
+            &[
+                buf_entry(5, &ids_a),
+                buf_entry(10, &node_base),
+                buf_entry(12, &oct_aux),
+            ],
+        );
+
+        let scan_hist =
+            ScanPlan::new(device, &histogram, hist_len, u4, &bgl_scan_u32, &bgl_dims, (13, 14));
+        let scan_com =
+            ScanPlan::new(device, &com_prefix, p1, v16, &bgl_scan_v4, &bgl_dims, (15, 16));
+        let scan_nb =
+            ScanPlan::new(device, &node_base, p1, u4, &bgl_scan_u32, &bgl_dims, (13, 14));
 
         Self {
             n: n_nodes,
-            hist_len,
             p1,
             bbox,
             world,
             keys_a,
-            keys_b,
+            _keys_b: keys_b,
             ids_a,
-            ids_b,
-            histogram,
+            _ids_b: ids_b,
+            _histogram: histogram,
             com_prefix,
-            flags,
-            node_base,
+            _flags: flags,
+            _node_base: node_base,
+            #[cfg(test)]
             oct_aux,
-            block_sums_u32,
-            block_sums_v4,
-            params_buf,
-            dims_hist_buf,
-            dims_p1_buf,
-            bgl_params,
-            bgl_dims,
-            bgl_bbox_clear,
+            _params_buf: params_buf,
             bgl_bbox_reduce,
-            bgl_bbox_finalize,
             bgl_morton,
-            bgl_histogram,
-            bgl_scatter,
-            bgl_scan_u32,
-            bgl_scan_serial_u32,
-            bgl_scan_v4,
-            bgl_scan_serial_v4,
             bgl_com,
-            bgl_flags,
-            bgl_ncount,
-            bgl_emit,
-            bgl_aux,
+            bg_params,
+            bg_bbox_clear,
+            bg_bbox_finalize,
+            bg_hist_a,
+            bg_hist_b,
+            bg_scatter_ab,
+            bg_scatter_ba,
+            bg_flags,
+            bg_ncount,
+            bg_emit,
+            #[cfg(test)]
+            bg_aux,
+            pos_bgs_cache: [None, None],
+            pos_cache_next_evict: 0,
+            scan_hist,
+            scan_com,
+            scan_nb,
             p_bbox_clear,
             p_bbox_reduce,
             p_bbox_finalize,
@@ -3302,52 +3634,39 @@ impl Octree {
             p_histogram,
             p_scatter,
             p_scan_local_u32,
-            p_scan_serial_u32,
             p_scan_fixup_u32,
             p_scan_local_v4,
-            p_scan_serial_v4,
             p_scan_fixup_v4,
             p_com,
             p_flags,
             p_ncount,
             p_emit,
+            #[cfg(test)]
             p_aux,
         }
     }
 
-    /// Record the whole build into `encoder`, reading `pos_in` and writing
-    /// the OctNode array `oct_nodes`. No host readback; all state lives on
-    /// the GPU.
-    fn encode_build(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        pos_in: &wgpu::Buffer,
-        oct_nodes: &wgpu::Buffer,
-    ) {
-        if self.n == 0 {
-            return;
+    /// Look up or populate the 3 `pos_in`-dependent bind groups in the 2-slot cache.
+    fn get_or_build_pos_bgs(&mut self, device: &wgpu::Device, pos_in: &wgpu::Buffer) -> usize {
+        let key = buffer_key(pos_in);
+        for (slot, entry) in self.pos_bgs_cache.iter().enumerate() {
+            if entry.as_ref().is_some_and(|e| e.key == key) {
+                return slot;
+            }
         }
-        let n = self.n;
-        let hl = self.hist_len;
-        let p1 = self.p1;
-
-        // Group-1 bind groups.
-        let bg_params = oct_bg(device, &self.bgl_params, &[buf_entry(0, &self.params_buf)]);
-        let bg_dims_hist = oct_bg(device, &self.bgl_dims, &[buf_entry(1, &self.dims_hist_buf)]);
-        let bg_dims_p1 = oct_bg(device, &self.bgl_dims, &[buf_entry(1, &self.dims_p1_buf)]);
-
-        // Group-0 bind groups.
-        let bg_bbox_clear = oct_bg(device, &self.bgl_bbox_clear, &[buf_entry(1, &self.bbox)]);
+        let slot = if self.pos_bgs_cache[0].is_none() {
+            0
+        } else if self.pos_bgs_cache[1].is_none() {
+            1
+        } else {
+            let s = self.pos_cache_next_evict;
+            self.pos_cache_next_evict = 1 - s;
+            s
+        };
         let bg_bbox_reduce = oct_bg(
             device,
             &self.bgl_bbox_reduce,
             &[buf_entry(0, pos_in), buf_entry(1, &self.bbox)],
-        );
-        let bg_bbox_finalize = oct_bg(
-            device,
-            &self.bgl_bbox_finalize,
-            &[buf_entry(1, &self.bbox), buf_entry(2, &self.world)],
         );
         let bg_morton = oct_bg(
             device,
@@ -3359,57 +3678,6 @@ impl Octree {
                 buf_entry(5, &self.ids_a),
             ],
         );
-        let bg_hist_a = oct_bg(
-            device,
-            &self.bgl_histogram,
-            &[buf_entry(3, &self.keys_a), buf_entry(7, &self.histogram)],
-        );
-        let bg_hist_b = oct_bg(
-            device,
-            &self.bgl_histogram,
-            &[buf_entry(3, &self.keys_b), buf_entry(7, &self.histogram)],
-        );
-        let bg_scatter_ab = oct_bg(
-            device,
-            &self.bgl_scatter,
-            &[
-                buf_entry(3, &self.keys_a),
-                buf_entry(4, &self.keys_b),
-                buf_entry(5, &self.ids_a),
-                buf_entry(6, &self.ids_b),
-                buf_entry(7, &self.histogram),
-            ],
-        );
-        let bg_scatter_ba = oct_bg(
-            device,
-            &self.bgl_scatter,
-            &[
-                buf_entry(3, &self.keys_b),
-                buf_entry(4, &self.keys_a),
-                buf_entry(5, &self.ids_b),
-                buf_entry(6, &self.ids_a),
-                buf_entry(7, &self.histogram),
-            ],
-        );
-        let bg_scan_hist = oct_bg(
-            device,
-            &self.bgl_scan_u32,
-            &[buf_entry(13, &self.histogram), buf_entry(14, &self.block_sums_u32)],
-        );
-        let bg_scan_nb = oct_bg(
-            device,
-            &self.bgl_scan_u32,
-            &[buf_entry(13, &self.node_base), buf_entry(14, &self.block_sums_u32)],
-        );
-        let bg_scan_serial_u32 =
-            oct_bg(device, &self.bgl_scan_serial_u32, &[buf_entry(14, &self.block_sums_u32)]);
-        let bg_scan_com = oct_bg(
-            device,
-            &self.bgl_scan_v4,
-            &[buf_entry(15, &self.com_prefix), buf_entry(16, &self.block_sums_v4)],
-        );
-        let bg_scan_serial_v4 =
-            oct_bg(device, &self.bgl_scan_serial_v4, &[buf_entry(16, &self.block_sums_v4)]);
         let bg_com = oct_bg(
             device,
             &self.bgl_com,
@@ -3419,74 +3687,62 @@ impl Octree {
                 buf_entry(8, &self.com_prefix),
             ],
         );
-        let bg_flags = oct_bg(
-            device,
-            &self.bgl_flags,
-            &[buf_entry(3, &self.keys_a), buf_entry(9, &self.flags)],
-        );
-        let bg_ncount = oct_bg(
-            device,
-            &self.bgl_ncount,
-            &[buf_entry(9, &self.flags), buf_entry(10, &self.node_base)],
-        );
-        let bg_emit = oct_bg(
-            device,
-            &self.bgl_emit,
-            &[
-                buf_entry(2, &self.world),
-                buf_entry(3, &self.keys_a),
-                buf_entry(5, &self.ids_a),
-                buf_entry(8, &self.com_prefix),
-                buf_entry(9, &self.flags),
-                buf_entry(10, &self.node_base),
-                buf_entry(11, oct_nodes),
-            ],
-        );
-        let bg_aux = oct_bg(
-            device,
-            &self.bgl_aux,
-            &[
-                buf_entry(5, &self.ids_a),
-                buf_entry(10, &self.node_base),
-                buf_entry(12, &self.oct_aux),
-            ],
-        );
+        self.pos_bgs_cache[slot] = Some(CachedOctPosBgs {
+            key,
+            bg_bbox_reduce,
+            bg_morton,
+            bg_com,
+        });
+        slot
+    }
 
-        let (nx, ny) = dispatch_grid(n);
-        let (hx, hy) = dispatch_grid(hl);
-        let (px, py) = dispatch_grid(p1);
+    /// Record the whole build into `encoder`, reading `pos_in` and writing the
+    /// bound `oct_nodes` buffer. Zero per-frame bind group allocations in steady state.
+    fn encode_build(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pos_in: &wgpu::Buffer,
+    ) {
+        if self.n == 0 {
+            return;
+        }
+        let pos_slot = self.get_or_build_pos_bgs(device, pos_in);
+        let pos_bgs = self.pos_bgs_cache[pos_slot].as_ref().unwrap();
+
+        let (nx, ny) = dispatch_grid(self.n);
+        let (px, py) = dispatch_grid(self.p1);
 
         // 1. Bounding box.
-        oct_pass(encoder, &self.p_bbox_clear, &bg_bbox_clear, &bg_params, 1, 1);
-        oct_pass(encoder, &self.p_bbox_reduce, &bg_bbox_reduce, &bg_params, nx, ny);
-        oct_pass(encoder, &self.p_bbox_finalize, &bg_bbox_finalize, &bg_params, 1, 1);
+        oct_pass(encoder, &self.p_bbox_clear, &self.bg_bbox_clear, &self.bg_params, 1, 1);
+        oct_pass(encoder, &self.p_bbox_reduce, &pos_bgs.bg_bbox_reduce, &self.bg_params, nx, ny);
+        oct_pass(encoder, &self.p_bbox_finalize, &self.bg_bbox_finalize, &self.bg_params, 1, 1);
         // 2. Morton keys into the a-buffers.
-        oct_pass(encoder, &self.p_morton, &bg_morton, &bg_params, nx, ny);
+        oct_pass(encoder, &self.p_morton, &pos_bgs.bg_morton, &self.bg_params, nx, ny);
         // 3. Radix sort, ping-ponging a<->b. 8 even passes end back in a.
         for pass in 0usize..8usize {
             let even = pass % 2 == 0;
-            let bg_hist = if even { &bg_hist_a } else { &bg_hist_b };
-            let bg_scatter = if even { &bg_scatter_ab } else { &bg_scatter_ba };
-            oct_pass(encoder, &self.p_histogram[pass], bg_hist, &bg_params, nx, ny);
-            oct_pass(encoder, &self.p_scan_local_u32, &bg_scan_hist, &bg_dims_hist, hx, hy);
-            oct_pass(encoder, &self.p_scan_serial_u32, &bg_scan_serial_u32, &bg_dims_hist, 1, 1);
-            oct_pass(encoder, &self.p_scan_fixup_u32, &bg_scan_hist, &bg_dims_hist, hx, hy);
-            oct_pass(encoder, &self.p_scatter[pass], bg_scatter, &bg_params, nx, ny);
+            let bg_hist = if even { &self.bg_hist_a } else { &self.bg_hist_b };
+            let bg_scatter = if even { &self.bg_scatter_ab } else { &self.bg_scatter_ba };
+            oct_pass(encoder, &self.p_histogram[pass], bg_hist, &self.bg_params, nx, ny);
+            self.scan_hist
+                .encode(encoder, &self.p_scan_local_u32, &self.p_scan_fixup_u32);
+            oct_pass(encoder, &self.p_scatter[pass], bg_scatter, &self.bg_params, nx, ny);
         }
         // 5. COM prefix sums over sorted bodies.
-        oct_pass(encoder, &self.p_com, &bg_com, &bg_params, px, py);
-        oct_pass(encoder, &self.p_scan_local_v4, &bg_scan_com, &bg_dims_p1, px, py);
-        oct_pass(encoder, &self.p_scan_serial_v4, &bg_scan_serial_v4, &bg_dims_p1, 1, 1);
-        oct_pass(encoder, &self.p_scan_fixup_v4, &bg_scan_com, &bg_dims_p1, px, py);
+        oct_pass(encoder, &self.p_com, &pos_bgs.bg_com, &self.bg_params, px, py);
+        self.scan_com
+            .encode(encoder, &self.p_scan_local_v4, &self.p_scan_fixup_v4);
         // 4/6. Level boundary flags, per-body node counts, DFS base scan.
-        oct_pass(encoder, &self.p_flags, &bg_flags, &bg_params, nx, ny);
-        oct_pass(encoder, &self.p_ncount, &bg_ncount, &bg_params, px, py);
-        oct_pass(encoder, &self.p_scan_local_u32, &bg_scan_nb, &bg_dims_p1, px, py);
-        oct_pass(encoder, &self.p_scan_serial_u32, &bg_scan_serial_u32, &bg_dims_p1, 1, 1);
-        oct_pass(encoder, &self.p_scan_fixup_u32, &bg_scan_nb, &bg_dims_p1, px, py);
-        // 7/8. Emit nodes and the aux (body_rank + node count) buffer.
-        oct_pass(encoder, &self.p_emit, &bg_emit, &bg_params, nx, ny);
-        oct_pass(encoder, &self.p_aux, &bg_aux, &bg_params, nx, ny);
+        oct_pass(encoder, &self.p_flags, &self.bg_flags, &self.bg_params, nx, ny);
+        oct_pass(encoder, &self.p_ncount, &self.bg_ncount, &self.bg_params, px, py);
+        self.scan_nb
+            .encode(encoder, &self.p_scan_local_u32, &self.p_scan_fixup_u32);
+        // 7. Emit nodes.
+        oct_pass(encoder, &self.p_emit, &self.bg_emit, &self.bg_params, nx, ny);
+        // 8. Aux buffer (body_rank + node count) is read only by unit tests.
+        #[cfg(test)]
+        oct_pass(encoder, &self.p_aux, &self.bg_aux, &self.bg_params, nx, ny);
     }
 }
 
@@ -5182,6 +5438,205 @@ mod tests {
             "coarsest {coarsest} should reduce below fine {} ({counts:?})",
             counts[0]
         );
+    }
+
+    #[test]
+    fn for_n_nodes_scales_steps_per_call() {
+        assert_eq!(GpuForceOptions::for_n_nodes(100).steps_per_call, 8);
+        assert_eq!(GpuForceOptions::for_n_nodes(39_999).steps_per_call, 8);
+        assert_eq!(GpuForceOptions::for_n_nodes(40_000).steps_per_call, 4);
+        assert_eq!(GpuForceOptions::for_n_nodes(99_999).steps_per_call, 4);
+        assert_eq!(GpuForceOptions::for_n_nodes(100_000).steps_per_call, 2);
+        assert_eq!(GpuForceOptions::for_n_nodes(158_000).steps_per_call, 2);
+        assert_eq!(GpuForceOptions::for_n_nodes(250_000).steps_per_call, 1);
+        assert_eq!(GpuForceOptions::for_n_nodes(1_000_000).steps_per_call, 1);
+    }
+
+    /// Multi-level parallel Blelloch scan (`u32` and `vec4<f32>`) must match CPU
+    /// exclusive prefix sums across 1-, 2-, and 3-level lengths (> 4096 elements).
+    #[tokio::test(flavor = "current_thread")]
+    async fn unit_gpu_parallel_scan_u32_and_v4_multi_level() {
+        let _gpu = gpu_test_guard();
+        let Some((device, queue)) = acquire_test_device().await else {
+            eprintln!("skipping (no gpu adapter)");
+            return;
+        };
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("octree.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/octree.wgsl"))),
+        });
+        let bgl_dims = oct_bgl(&device, "test_scan_dims", &[uniform_entry(1)]);
+        let bgl_u32 = oct_bgl(
+            &device,
+            "test_scan_u32",
+            &[storage_entry(13, false), storage_entry(14, false)],
+        );
+        let bgl_v4 = oct_bgl(
+            &device,
+            "test_scan_v4",
+            &[storage_entry(15, false), storage_entry(16, false)],
+        );
+        let mk_pipe = |name: &str, g0: &wgpu::BindGroupLayout| {
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(name),
+                bind_group_layouts: &[g0, &bgl_dims],
+                push_constant_ranges: &[],
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&pl),
+                module: &shader,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let p_local_u32 = mk_pipe("scan_local_u32", &bgl_u32);
+        let p_fixup_u32 = mk_pipe("scan_fixup_u32", &bgl_u32);
+        let p_local_v4 = mk_pipe("scan_local_v4", &bgl_v4);
+        let p_fixup_v4 = mk_pipe("scan_fixup_v4", &bgl_v4);
+
+        for &len in &[1usize, 64, 65, 4096, 4097, 5000, 16385] {
+            // u32 scan
+            let input_u32: Vec<u32> = (0..len).map(|i| ((i * 37 + 3) % 19) as u32).collect();
+            let mut expected_u32 = Vec::with_capacity(len);
+            let mut acc = 0u32;
+            for &v in &input_u32 {
+                expected_u32.push(acc);
+                acc = acc.wrapping_add(v);
+            }
+            let buf_u32 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("test_u32_data"),
+                contents: bytemuck::cast_slice(&input_u32),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
+            let plan_u32 = ScanPlan::new(
+                &device,
+                &buf_u32,
+                len as u32,
+                4,
+                &bgl_u32,
+                &bgl_dims,
+                (13, 14),
+            );
+            let mut enc = device.create_command_encoder(&Default::default());
+            plan_u32.encode(&mut enc, &p_local_u32, &p_fixup_u32);
+            queue.submit(Some(enc.finish()));
+            let raw = read_back_bytes(&device, &queue, &buf_u32, (len * 4) as u64).await;
+            let got_u32: &[u32] = bytemuck::cast_slice(&raw);
+            assert_eq!(got_u32, expected_u32.as_slice(), "u32 scan mismatch at len={len}");
+
+            // vec4<f32> scan (exact small integer floats so no rounding ambiguity)
+            let input_v4: Vec<[f32; 4]> = (0..len)
+                .map(|i| {
+                    let a = (i % 7) as f32;
+                    [1.0, a, (i % 5) as f32 * 0.5, (i % 3) as f32 * 0.25]
+                })
+                .collect();
+            let mut expected_v4 = Vec::with_capacity(len);
+            let mut acc_v4 = [0.0f64; 4];
+            for v in &input_v4 {
+                expected_v4.push([
+                    acc_v4[0] as f32,
+                    acc_v4[1] as f32,
+                    acc_v4[2] as f32,
+                    acc_v4[3] as f32,
+                ]);
+                for c in 0..4 {
+                    acc_v4[c] += v[c] as f64;
+                }
+            }
+            let buf_v4 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("test_v4_data"),
+                contents: bytemuck::cast_slice(&input_v4),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
+            let plan_v4 = ScanPlan::new(
+                &device,
+                &buf_v4,
+                len as u32,
+                16,
+                &bgl_v4,
+                &bgl_dims,
+                (15, 16),
+            );
+            let mut enc = device.create_command_encoder(&Default::default());
+            plan_v4.encode(&mut enc, &p_local_v4, &p_fixup_v4);
+            queue.submit(Some(enc.finish()));
+            let raw_v4 = read_back_bytes(&device, &queue, &buf_v4, (len * 16) as u64).await;
+            let got_v4: &[[f32; 4]] = bytemuck::cast_slice(&raw_v4);
+            for (i, (g, e)) in got_v4.iter().zip(expected_v4.iter()).enumerate() {
+                for c in 0..4 {
+                    let tol = e[c].abs() * 1e-5 + 1e-4;
+                    assert!(
+                        (g[c] - e[c]).abs() <= tol,
+                        "v4 scan mismatch at len={len} idx={i} comp={c}: got {} expected {}",
+                        g[c],
+                        e[c]
+                    );
+                }
+            }
+        }
+    }
+
+    /// 4-byte GPU `energy_reduce` must match CPU max over finite non-negative values.
+    #[tokio::test(flavor = "current_thread")]
+    async fn unit_gpu_energy_reduce_matches_cpu_max() {
+        let _gpu = gpu_test_guard();
+        let Some((device, queue)) = acquire_test_device().await else {
+            eprintln!("skipping (no gpu adapter)");
+            return;
+        };
+        let n = 5000usize;
+        let mut energies: Vec<f32> = (0..n).map(|i| (i % 997) as f32 * 0.125).collect();
+        energies[3210] = 423.75;
+        energies[17] = f32::NAN;
+        energies[4999] = -5.0;
+
+        let pipes = build_pipeline(&device);
+        let energy_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("test_energy"),
+            contents: bytemuck::cast_slice(&energies),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let energy_max_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_energy_max"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params_raw = SimParamsRaw {
+            n_nodes: n as u32,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("test_params"),
+            contents: bytemuck::bytes_of(&params_raw),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bg = make_energy_reduce_bg(
+            &device,
+            &pipes.energy_reduce_bgl,
+            &params_buf,
+            &energy_buf,
+            &energy_max_buf,
+        );
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.clear_buffer(&energy_max_buf, 0, Some(4));
+        {
+            let mut cp = enc.begin_compute_pass(&Default::default());
+            cp.set_pipeline(&pipes.energy_reduce);
+            cp.set_bind_group(0, &bg, &[]);
+            dispatch_1d(&mut cp, n as u32);
+        }
+        queue.submit(Some(enc.finish()));
+        let bytes = read_back_bytes(&device, &queue, &energy_max_buf, 4).await;
+        let bits = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let got = f32::from_bits(bits);
+        assert_eq!(got, 423.75, "GPU energy_reduce returned {got}, expected 423.75");
     }
 }
 

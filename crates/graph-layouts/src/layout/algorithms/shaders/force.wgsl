@@ -104,6 +104,7 @@ struct SimParams {
 @group(0) @binding(4) var<storage, read>       edge_neighbors:  array<u32>;
 @group(0) @binding(5) var<uniform>             params:          SimParams;
 @group(0) @binding(6) var<storage, read_write> energy_out:      array<f32>;
+@group(0) @binding(7) var<storage, read_write> energy_max:      array<atomic<u32>>;
 
 // ---- Barnes-Hut octree bindings (group 1) ----------------------------------
 //
@@ -125,6 +126,7 @@ struct OctNode {
     links:    vec4<u32>,
 };
 @group(1) @binding(1) var<storage, read> oct_nodes: array<OctNode>;
+@group(1) @binding(2) var<storage, read> oct_sorted_ids: array<u32>;
 
 const OCT_END: u32 = 0xFFFFFFFFu;
 const OCT_BODY_INTERNAL: u32 = 0xFFFFFFFFu;
@@ -262,9 +264,14 @@ fn force_step(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    let i = linear_index(gid, nwg);
-    if (i >= params.n_nodes) {
+    let rank = linear_index(gid, nwg);
+    if (rank >= params.n_nodes) {
         return;
+    }
+    var i = rank;
+    if (params.repulsion_mode == 1u) {
+        // Walk bodies in Morton order so adjacent SIMD lanes traverse matching octree branches.
+        i = oct_sorted_ids[rank];
     }
 
     let pos_full = positions_in[i];
@@ -499,6 +506,41 @@ fn force_step(
     // share of every pairwise repulsion.
     positions_out[i] = vec4<f32>(new_pos, charge);
 
-    // Track per-node KE proxy = |vel|^2. CPU reduces.
+    // Per-node KE proxy = |vel|^2; reduced on GPU by `energy_reduce`.
     energy_out[i] = dot(vel, vel);
+}
+
+var<workgroup> wg_ke: array<f32, 64>;
+
+// Reduces `energy_out[0..n_nodes]` to a single max f32 stored as order-preserving
+// u32 bits in `energy_max[0]` (valid for all finite non-negative floats).
+@compute @workgroup_size(64)
+fn energy_reduce(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let idx = linear_index(gid, nwg);
+    var v = 0.0;
+    if (idx < params.n_nodes) {
+        let e = energy_out[idx];
+        // Guard against NaN/Inf/negative so bitcast<u32> preserves f32 order.
+        if (e == e && e > 0.0 && e < 3.4e+38) {
+            v = e;
+        }
+    }
+    wg_ke[lid.x] = v;
+    workgroupBarrier();
+    var s = 32u;
+    loop {
+        if (s == 0u) { break; }
+        if (lid.x < s) {
+            wg_ke[lid.x] = max(wg_ke[lid.x], wg_ke[lid.x + s]);
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    if (lid.x == 0u) {
+        atomicMax(&energy_max[0], bitcast<u32>(wg_ke[0]));
+    }
 }
