@@ -176,3 +176,60 @@ fn unit_kcore_path_is_one_core() {
         assert_eq!(g.nodes[id].metrics.kcore, 1, "node {id}");
     }
 }
+
+#[test]
+fn compute_all_matches_individual_metrics_on_mixed_graph() {
+    let mut base = VaultGraph::new();
+    for id in ["a", "b", "c", "d", "e", "f", "iso"] {
+        base.add_node(VaultNode { id: id.to_string(), ..Default::default() });
+    }
+    // Clique 1 + parallel edge + self-loop
+    base.add_edge(VaultEdge::new("a", "b"));
+    base.add_edge(VaultEdge::new("a", "b"));
+    base.add_edge(VaultEdge::new("b", "c"));
+    base.add_edge(VaultEdge::new("c", "a"));
+    base.add_edge(VaultEdge::new("a", "a"));
+    // Bridge + Clique 2
+    base.add_edge(VaultEdge::new("c", "d"));
+    base.add_edge(VaultEdge::new("d", "e"));
+    base.add_edge(VaultEdge::new("e", "f"));
+    base.add_edge(VaultEdge::new("f", "d"));
+    // Edge with one missing endpoint to verify degree parity
+    base.add_edge(VaultEdge::new("f", "missing"));
+
+    let mut via_all = base.clone();
+    crate::compute_all(&mut via_all);
+
+    let mut via_single = base;
+    crate::compute_degree(&mut via_single);
+    crate::compute_pagerank(&mut via_single, 0.85, 50);
+    crate::compute_betweenness(&mut via_single, 500);
+    crate::compute_kcore(&mut via_single);
+    crate::compute_wcc(&mut via_single);
+    crate::compute_louvain(&mut via_single, 10);
+
+    assert_eq!(via_all.num_wcc, via_single.num_wcc);
+    assert_eq!(via_all.num_communities, via_single.num_communities);
+    assert_eq!(via_all.community_levels, via_single.community_levels);
+    for (id, a_node) in &via_all.nodes {
+        let s_node = &via_single.nodes[id];
+        assert_eq!(a_node.metrics.degree, s_node.metrics.degree, "degree {id}");
+        assert_eq!(a_node.metrics.indegree, s_node.metrics.indegree, "indegree {id}");
+        assert_eq!(a_node.metrics.outdegree, s_node.metrics.outdegree, "outdegree {id}");
+        assert_eq!(a_node.metrics.kcore, s_node.metrics.kcore, "kcore {id}");
+        assert_eq!(a_node.metrics.wcc, s_node.metrics.wcc, "wcc {id}");
+        assert_eq!(a_node.metrics.community, s_node.metrics.community, "community {id}");
+        assert!(
+            (a_node.metrics.pagerank - s_node.metrics.pagerank).abs() < 1e-12,
+            "pagerank {id}"
+        );
+        assert!(
+            (a_node.metrics.betweenness - s_node.metrics.betweenness).abs() < 1e-12,
+            "betweenness {id}"
+        );
+    }
+    // Bridge endpoints should have strictly positive betweenness; isolated node 0.
+    assert!(via_all.nodes["c"].metrics.betweenness > 0.0);
+    assert!(via_all.nodes["d"].metrics.betweenness > 0.0);
+    assert_eq!(via_all.nodes["iso"].metrics.betweenness, 0.0);
+}

@@ -9,18 +9,21 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use data_loader::{DiscoveryField, DiscoveryFieldType, ImporterSchema, SearchDocument};
 use tantivy::{
-    collector::{Count, TopDocs},
+    collector::{Collector, Count, SegmentCollector, TopDocs},
+    columnar::Column,
     directory::MmapDirectory,
     doc,
     query::{Query, QueryParser, TermQuery},
     schema::{
         Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value as TantivyValue,
-        STORED, STRING,
+        FAST, STORED, STRING,
     },
-    Index, IndexReader, IndexSettings, ReloadPolicy, SnippetGenerator, TantivyDocument, Term,
+    DocId, Index, IndexReader, IndexSettings, ReloadPolicy, Score, Searcher, SegmentOrdinal,
+    SegmentReader, SnippetGenerator, TantivyDocument, Term,
 };
 
 const WRITER_MEMORY_BYTES: usize = 50_000_000;
+const NODE_IDX_FIELD: &str = "_node_idx";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
@@ -58,10 +61,30 @@ pub struct SearchIndex {
 
 impl SearchIndex {
     pub fn build(schema: &ImporterSchema, documents: &[SearchDocument]) -> Result<Self> {
+        Self::build_inner(schema, documents, None::<fn(&str) -> Option<u32>>)
+    }
+
+    pub fn build_with_indices(
+        schema: &ImporterSchema,
+        documents: &[SearchDocument],
+        id_to_idx: impl Fn(&str) -> Option<u32>,
+    ) -> Result<Self> {
+        Self::build_inner(schema, documents, Some(id_to_idx))
+    }
+
+    fn build_inner<F>(
+        schema: &ImporterSchema,
+        documents: &[SearchDocument],
+        id_to_idx: Option<F>,
+    ) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<u32>,
+    {
         schema.validate().map_err(anyhow::Error::msg)?;
 
         let mut builder = Schema::builder();
         let node_id = builder.add_text_field("_node_id", STRING | STORED);
+        let node_idx = builder.add_u64_field(NODE_IDX_FIELD, FAST);
         let text_indexing = TextFieldIndexing::default()
             .set_tokenizer("en_stem")
             .set_index_option(IndexRecordOption::WithFreqsAndPositions);
@@ -115,8 +138,20 @@ impl SearchIndex {
             .map(|descriptor| (descriptor.key.as_str(), descriptor))
             .collect();
 
-        for source in documents {
-            let mut document = doc!(node_id => source.node_id.clone());
+        for (doc_pos, source) in documents.iter().enumerate() {
+            let dense_idx = match &id_to_idx {
+                Some(lookup) => lookup(&source.node_id).with_context(|| {
+                    format!(
+                        "search document {:?} is absent from graph node index map",
+                        source.node_id
+                    )
+                })?,
+                None => doc_pos as u32,
+            };
+            let mut document = doc!(
+                node_id => source.node_id.clone(),
+                node_idx => u64::from(dense_idx),
+            );
             for indexed in &fields {
                 let descriptor = descriptors
                     .get(indexed.descriptor.key.as_str())
@@ -196,32 +231,8 @@ impl SearchIndex {
             });
         }
 
-        let default_fields = self.fields.iter().map(|field| field.field).collect();
         let searcher = self.reader.searcher();
-        let index = searcher.index();
-        let mut parser = QueryParser::for_index(index, default_fields);
-        parser.set_conjunction_by_default();
-        for indexed in &self.fields {
-            parser.set_field_boost(indexed.field, f32::from(indexed.descriptor.boost));
-        }
-        // A query that is exactly a node id finds that node. Namespaced ids
-        // (`pest:<package>:<local>`) would otherwise parse as a query on a
-        // field named after the source kind and be rejected as unknown.
-        let exact_id: Box<dyn Query> = Box::new(TermQuery::new(
-            Term::from_field_text(self.node_id, query),
-            IndexRecordOption::Basic,
-        ));
-        let parsed = if searcher
-            .search(&exact_id, &Count)
-            .context("look up discovery node id")?
-            > 0
-        {
-            exact_id
-        } else {
-            parser
-                .parse_query(query)
-                .with_context(|| format!("parse discovery query {query:?}"))?
-        };
+        let parsed = self.parse_query(&searcher, query)?;
 
         let (mut top, mut total) = searcher
             .search(&parsed, &(TopDocs::with_limit(limit), Count))
@@ -285,6 +296,65 @@ impl SearchIndex {
         }
 
         Ok(SearchResults { total, hits })
+    }
+
+    /// Return sorted, deduplicated dense node indices matching `query` by
+    /// reading the `_node_idx` fast field directly without scoring or loading
+    /// stored documents.
+    pub fn search_match_indices(&self, query: &str) -> Result<Vec<u32>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let searcher = self.reader.searcher();
+        let parsed = self.parse_query(&searcher, query)?;
+        let collector = NodeIdxCollector {
+            field_name: NODE_IDX_FIELD,
+        };
+        let mut indices = searcher
+            .search(&parsed, &collector)
+            .context("search importer discovery index for match indices")?;
+
+        if indices.is_empty() {
+            if let Some(fallback) = self.fuzzy_query(query) {
+                indices = searcher
+                    .search(&fallback, &collector)
+                    .context("fuzzy search importer discovery index for match indices")?;
+            }
+        }
+
+        indices.sort_unstable();
+        indices.dedup();
+        Ok(indices)
+    }
+
+    fn parse_query(&self, searcher: &Searcher, query: &str) -> Result<Box<dyn Query>> {
+        let default_fields = self.fields.iter().map(|field| field.field).collect();
+        let index = searcher.index();
+        let mut parser = QueryParser::for_index(index, default_fields);
+        parser.set_conjunction_by_default();
+        for indexed in &self.fields {
+            parser.set_field_boost(indexed.field, f32::from(indexed.descriptor.boost));
+        }
+        // A query that is exactly a node id finds that node. Namespaced ids
+        // (`pest:<package>:<local>`) would otherwise parse as a query on a
+        // field named after the source kind and be rejected as unknown.
+        let exact_id: Box<dyn Query> = Box::new(TermQuery::new(
+            Term::from_field_text(self.node_id, query),
+            IndexRecordOption::Basic,
+        ));
+        if searcher
+            .search(&exact_id, &Count)
+            .context("look up discovery node id")?
+            > 0
+        {
+            Ok(exact_id)
+        } else {
+            parser
+                .parse_query(query)
+                .with_context(|| format!("parse discovery query {query:?}"))
+        }
     }
 
     /// Build the typo/prefix-tolerant fallback for a query that matched
@@ -358,6 +428,59 @@ fn open_mmap_or_ram_index(schema: Schema) -> (Index, Option<tempfile::TempDir>) 
             tracing::warn!(error = %err, "mmap Tantivy index failed; using RAM index");
             (Index::create_in_ram(schema), None)
         }
+    }
+}
+
+struct NodeIdxCollector {
+    field_name: &'static str,
+}
+
+impl Collector for NodeIdxCollector {
+    type Fruit = Vec<u32>;
+    type Child = NodeIdxSegmentCollector;
+
+    fn for_segment(
+        &self,
+        _segment_local_id: SegmentOrdinal,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        let reader = segment.fast_fields().u64(self.field_name)?;
+        Ok(NodeIdxSegmentCollector {
+            reader,
+            indices: Vec::new(),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
+        let total: usize = segment_fruits.iter().map(Vec::len).sum();
+        let mut merged = Vec::with_capacity(total);
+        for fruit in segment_fruits {
+            merged.extend(fruit);
+        }
+        Ok(merged)
+    }
+}
+
+struct NodeIdxSegmentCollector {
+    reader: Column<u64>,
+    indices: Vec<u32>,
+}
+
+impl SegmentCollector for NodeIdxSegmentCollector {
+    type Fruit = Vec<u32>;
+
+    fn collect(&mut self, doc: DocId, _score: Score) {
+        if let Some(idx) = self.reader.first(doc) {
+            self.indices.push(idx as u32);
+        }
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        self.indices
     }
 }
 
@@ -518,5 +641,61 @@ mod tests {
 
         // Nonsense stays empty rather than matching the whole corpus.
         assert_eq!(index.search("zzzzqqqqxxxx", 10, false).unwrap().total, 0);
+    }
+
+    #[test]
+    fn search_match_indices_matches_search_results_with_custom_dense_indices() {
+        let documents = vec![
+            SearchDocument::new("okf:catalog:alpha")
+                .with("id", "okf:catalog:alpha")
+                .with("title", "Customer aspirin orders")
+                .with("tags", json!(["finance", "shared"]))
+                .with("kind", "Table"),
+            SearchDocument::new("okf:catalog:beta")
+                .with("id", "okf:catalog:beta")
+                .with("title", "Incident response")
+                .with("tags", json!(["oncall", "shared"]))
+                .with("kind", "Playbook"),
+            SearchDocument::new("okf:catalog:gamma")
+                .with("id", "okf:catalog:gamma")
+                .with("title", "Revenue forecast")
+                .with("tags", json!(["finance"]))
+                .with("kind", "Table"),
+        ];
+        // Deliberately non-sequential dense indices to verify id_to_idx lookup.
+        let id_to_idx: HashMap<String, u32> = HashMap::from([
+            ("okf:catalog:alpha".to_string(), 42),
+            ("okf:catalog:beta".to_string(), 7),
+            ("okf:catalog:gamma".to_string(), 19),
+        ]);
+        let index =
+            SearchIndex::build_with_indices(&schema(), &documents, |id| id_to_idx.get(id).copied())
+                .unwrap();
+
+        for query in [
+            "tags:shared",
+            "kind:Table",
+            "okf:catalog:beta",
+            "aspirn",
+            "zzzzqqqqxxxx",
+            "   ",
+        ] {
+            let expected: Vec<u32> = {
+                let mut v: Vec<u32> = index
+                    .search(query, documents.len(), false)
+                    .unwrap()
+                    .hits
+                    .into_iter()
+                    .map(|hit| id_to_idx[&hit.id])
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            let actual = index.search_match_indices(query).unwrap();
+            assert_eq!(actual, expected, "mismatch for query {query:?}");
+        }
+
+        assert!(index.search_match_indices("secret:value").is_err());
     }
 }

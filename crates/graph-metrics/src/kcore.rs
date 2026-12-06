@@ -1,33 +1,43 @@
-use std::collections::HashMap;
+use crate::csr::GraphCsr;
 use vault_data::VaultGraph;
 
-/// Core number of every node in the simple undirected graph underlying
-/// `graph` (direction, parallel edges, and self-loops collapsed), by
-/// Batagelj–Zaversnik bucket peeling in O(n + m).
-pub fn compute_kcore(graph: &mut VaultGraph) {
-    let ids: Vec<String> = graph.nodes.keys().cloned().collect();
-    let n = ids.len();
-    if n == 0 { return; }
+/// Core number of every node in the simple undirected graph underlying `csr`
+/// (direction, parallel edges, and self-loops collapsed) by Batagelj–Zaversnik
+/// bucket peeling in O(n + m).
+pub(crate) fn kcore_from_csr(csr: &GraphCsr) -> Vec<usize> {
+    let n = csr.n;
+    if n == 0 {
+        return Vec::new();
+    }
 
-    let idx: HashMap<String, usize> = ids.iter().enumerate().map(|(i, id)| (id.clone(), i)).collect();
-
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for edge in &graph.edges {
-        if let (Some(&si), Some(&ti)) = (idx.get(&edge.source), idx.get(&edge.target)) {
-            if si != ti {
-                adj[si].push(ti);
-                adj[ti].push(si);
+    // Build a flat simple-undirected CSR (no self-loops, no parallel edges).
+    let mut simple_offsets = Vec::with_capacity(n + 1);
+    let mut simple_neighbors = Vec::with_capacity(csr.undir_neighbors.len());
+    let mut deg = Vec::with_capacity(n);
+    simple_offsets.push(0u32);
+    for v in 0..n {
+        let start = simple_neighbors.len();
+        simple_neighbors.extend(
+            csr.undir_neighbors(v)
+                .iter()
+                .copied()
+                .filter(|&u| u as usize != v),
+        );
+        simple_neighbors[start..].sort_unstable();
+        let mut write = start;
+        for read in start..simple_neighbors.len() {
+            if write == start || simple_neighbors[read] != simple_neighbors[write - 1] {
+                simple_neighbors[write] = simple_neighbors[read];
+                write += 1;
             }
         }
-    }
-    for nbrs in &mut adj {
-        nbrs.sort_unstable();
-        nbrs.dedup();
+        simple_neighbors.truncate(write);
+        deg.push(write - start);
+        simple_offsets.push(write as u32);
     }
 
     // `order` holds nodes sorted by current degree; `bin_start[d]` is the
     // first slot of degree-d nodes and `pos[v]` is v's slot.
-    let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
     let max_deg = deg.iter().copied().max().unwrap_or(0);
     let mut bin_start = vec![0usize; max_deg + 1];
     for &d in &deg {
@@ -52,9 +62,11 @@ pub fn compute_kcore(graph: &mut VaultGraph) {
 
     for i in 0..n {
         let v = order[i];
-        for &u in &adj[v] {
+        let nb_start = simple_offsets[v] as usize;
+        let nb_end = simple_offsets[v + 1] as usize;
+        for &u_u32 in &simple_neighbors[nb_start..nb_end] {
+            let u = u_u32 as usize;
             if deg[u] > deg[v] {
-                // Move u to the front of its bin, then shrink the bin by one.
                 let du = deg[u];
                 let first = bin_start[du];
                 let w = order[first];
@@ -69,9 +81,16 @@ pub fn compute_kcore(graph: &mut VaultGraph) {
         }
     }
 
-    for (i, id) in ids.iter().enumerate() {
-        if let Some(node) = graph.nodes.get_mut(id) {
-            node.metrics.kcore = deg[i];
-        }
+    deg
+}
+
+pub fn compute_kcore(graph: &mut VaultGraph) {
+    if graph.nodes.is_empty() {
+        return;
+    }
+    let csr = GraphCsr::from_graph(graph);
+    let deg = kcore_from_csr(&csr);
+    for (i, node) in graph.nodes.values_mut().enumerate() {
+        node.metrics.kcore = deg[i];
     }
 }

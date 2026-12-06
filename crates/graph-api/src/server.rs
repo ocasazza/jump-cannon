@@ -1373,84 +1373,100 @@ async fn compute_soup_post(
     let seed = req.seed.unwrap_or(1);
     let morphology = req.morphology.as_deref().unwrap_or("sheet").to_string();
 
-    // 1. Synthesize the soup snapshot (it becomes graph-api's active graph in
-    //    step 3, after the worker accepts it, so the renderer fetches its node
-    //    set matching the streamed positions). Synthesized directly.
-    let soup_namespace =
-        data_loader::identity::Namespace::new("generate", "compute-soup")
-            .expect("the compute-soup namespace is valid");
-    let mut vg = vault_data::VaultGraph::new();
-    let mut search_documents = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        let local = format!("s{i}");
-        let id = soup_namespace
-            .node_id(&local)
-            .expect("ordinal soup local ids are valid");
-        vg.add_node(vault_data::VaultNode {
-            id: id.clone(),
-            meta: vault_data::NodeMeta {
-                tags: vec!["particle".into()],
-                path: local.clone(),
-                doctype: Some("particle".into()),
-                ..vault_data::NodeMeta::new("compute-soup", local)
-            },
-            ..Default::default()
-        });
-        search_documents.push(
-            data_loader::SearchDocument::new(&id)
-                .with("id", id)
-                .with("title", format!("s{i}"))
-                .with("tags", serde_json::json!(["particle"]))
-                .with("path", format!("s{i}"))
-                .with("type", "particle"),
-        );
-    }
-    let schema = data_loader::ImporterSchema::new(
-        "generate",
-        vec![
-            data_loader::DiscoveryField::new("id", data_loader::DiscoveryFieldType::Keyword, true)
+    // 1. Synthesize the soup snapshot, CSR, and initial positions off the async
+    //    worker thread so large soups never stall Tokio.
+    let (snapshot, csr, positions) = match tokio::task::spawn_blocking(move || {
+        let soup_namespace =
+            data_loader::identity::Namespace::new("generate", "compute-soup")
+                .expect("the compute-soup namespace is valid");
+        let mut vg = vault_data::VaultGraph::new();
+        let mut search_documents = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let local = format!("s{i}");
+            let id = soup_namespace
+                .node_id(&local)
+                .expect("ordinal soup local ids are valid");
+            vg.add_node(vault_data::VaultNode {
+                id: id.clone(),
+                meta: vault_data::NodeMeta {
+                    tags: vec!["particle".into()],
+                    path: local.clone(),
+                    doctype: Some("particle".into()),
+                    ..vault_data::NodeMeta::new("compute-soup", local)
+                },
+                ..Default::default()
+            });
+            search_documents.push(
+                data_loader::SearchDocument::new(&id)
+                    .with("id", id)
+                    .with("title", format!("s{i}"))
+                    .with("tags", serde_json::json!(["particle"]))
+                    .with("path", format!("s{i}"))
+                    .with("type", "particle"),
+            );
+        }
+        let schema = data_loader::ImporterSchema::new(
+            "generate",
+            vec![
+                data_loader::DiscoveryField::new(
+                    "id",
+                    data_loader::DiscoveryFieldType::Keyword,
+                    true,
+                )
                 .searchable(2),
-            data_loader::DiscoveryField::new("title", data_loader::DiscoveryFieldType::Text, true)
+                data_loader::DiscoveryField::new(
+                    "title",
+                    data_loader::DiscoveryFieldType::Text,
+                    true,
+                )
                 .searchable(4)
                 .snippet(),
-            data_loader::DiscoveryField::new(
-                "tags",
-                data_loader::DiscoveryFieldType::KeywordList,
-                true,
-            )
-            .searchable(3)
-            .facetable(),
-            data_loader::DiscoveryField::new(
-                "path",
-                data_loader::DiscoveryFieldType::Keyword,
-                true,
-            )
-            .searchable(2),
-            data_loader::DiscoveryField::new(
-                "type",
-                data_loader::DiscoveryFieldType::Keyword,
-                true,
-            )
-            .searchable(2)
-            .facetable(),
-        ],
-        vec![data_loader::EdgeTypeSchema::directed(
-            "bond",
-            "Dynamic particle bond",
-        )],
-        data_loader::TagHierarchySchema::slash(),
-    );
-    let snapshot = match crate::state::GraphSnapshot::build(
-        vg,
-        crate::state::SnapshotSource::new("compute-soup", "Compute soup", "1"),
-        schema,
-        search_documents,
-        &data_loader::NoProgress,
-    ) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
+                data_loader::DiscoveryField::new(
+                    "tags",
+                    data_loader::DiscoveryFieldType::KeywordList,
+                    true,
+                )
+                .searchable(3)
+                .facetable(),
+                data_loader::DiscoveryField::new(
+                    "path",
+                    data_loader::DiscoveryFieldType::Keyword,
+                    true,
+                )
+                .searchable(2),
+                data_loader::DiscoveryField::new(
+                    "type",
+                    data_loader::DiscoveryFieldType::Keyword,
+                    true,
+                )
+                .searchable(2)
+                .facetable(),
+            ],
+            vec![data_loader::EdgeTypeSchema::directed(
+                "bond",
+                "Dynamic particle bond",
+            )],
+            data_loader::TagHierarchySchema::slash(),
+        );
+        let snapshot = crate::state::GraphSnapshot::build(
+            vg,
+            crate::state::SnapshotSource::new("compute-soup", "Compute soup", "1"),
+            schema,
+            search_documents,
+            &data_loader::NoProgress,
+        )
+        .map_err(|error| format!("build soup snapshot: {error}"))?;
+        let csr = soup_csr_bytes(n);
+        let positions = soup_positions_bytes(n, radius, seed);
+        Ok::<_, String>((snapshot, csr, positions))
+    })
+    .await
+    {
+        Ok(Ok(built)) => built,
+        Ok(Err(msg)) => return err(msg, initial_revision, initial_generation),
+        Err(join_err) => {
             return err(
-                format!("build soup snapshot: {error}"),
+                format!("build soup snapshot task failed: {join_err}"),
                 initial_revision,
                 initial_generation,
             )
@@ -1463,8 +1479,6 @@ async fn compute_soup_post(
     //    parked on-demand GPU session leaves the compute Service with zero
     //    endpoints) the request must fail without clobbering the current
     //    snapshot.
-    let csr = soup_csr_bytes(n);
-    let positions = soup_positions_bytes(n, radius, seed);
     let worker_n = match s
         .inner
         .compute_broker
@@ -2091,8 +2105,9 @@ async fn search_rich(
     let s = selection.0;
     let snap = s.snapshot();
     let limit = p.limit.unwrap_or(50).min(5_000) as usize;
-    match snap.search_index.search(&p.q, limit, true) {
-        Ok(results) => Json(serde_json::json!({
+    let query = p.q;
+    match tokio::task::spawn_blocking(move || snap.search_index.search(&query, limit, true)).await {
+        Ok(Ok(results)) => Json(serde_json::json!({
             "total": results.total,
             "results": results.hits.into_iter().map(|hit| serde_json::json!({
                 "id": hit.id,
@@ -2101,7 +2116,8 @@ async fn search_rich(
             })).collect::<Vec<_>>(),
         }))
         .into_response(),
-        Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        Err(join_err) => (StatusCode::INTERNAL_SERVER_ERROR, join_err.to_string()).into_response(),
     }
 }
 
@@ -2109,15 +2125,18 @@ async fn search(selection: SourceSelection, Query(p): Query<SearchParams>) -> im
     let s = selection.0;
     let snap = s.snapshot();
     let limit = p.limit.unwrap_or(50).min(5_000) as usize;
-    match snap.search_index.search(&p.q, limit, false) {
-        Ok(results) => {
+    let query = p.q;
+    match tokio::task::spawn_blocking(move || snap.search_index.search(&query, limit, false)).await
+    {
+        Ok(Ok(results)) => {
             let msg = proto::SearchResults {
                 total: results.total.min(u32::MAX as usize) as u32,
                 ids: results.hits.into_iter().map(|hit| hit.id).collect(),
             };
             proto_response(&msg).into_response()
         }
-        Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        Err(join_err) => (StatusCode::INTERNAL_SERVER_ERROR, join_err.to_string()).into_response(),
     }
 }
 
@@ -2132,28 +2151,19 @@ async fn search_matches(
 ) -> axum::response::Response {
     let s = selection.0;
     let snap = s.snapshot();
-    let results = match snap
-        .search_index
-        .search(&p.q, snap.graph.nodes.len(), false)
+    let revision = snap.revision;
+    let query = p.q;
+    let indices = match tokio::task::spawn_blocking(move || {
+        snap.search_index.search_match_indices(&query)
+    })
+    .await
     {
-        Ok(results) => results,
-        Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        Ok(Ok(indices)) => indices,
+        Ok(Err(error)) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        Err(join_err) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, join_err.to_string()).into_response()
+        }
     };
-
-    let mut indices = Vec::with_capacity(results.hits.len());
-    for hit in results.hits {
-        let Some(index) = snap.id_to_idx(&hit.id) else {
-            tracing::error!(node_id = %hit.id, "search result is absent from its graph snapshot");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "search index is inconsistent with the graph snapshot",
-            )
-                .into_response();
-        };
-        indices.push(index);
-    }
-    indices.sort_unstable();
-    indices.dedup();
 
     let mut bytes = Vec::with_capacity(indices.len() * std::mem::size_of::<u32>());
     for index in indices {
@@ -2161,7 +2171,7 @@ async fn search_matches(
     }
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(OCTET_CT));
-    insert_graph_revision(&mut headers, snap.revision);
+    insert_graph_revision(&mut headers, revision);
     (StatusCode::OK, headers, bytes).into_response()
 }
 

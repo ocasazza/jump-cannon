@@ -1,3 +1,4 @@
+mod csr;
 mod degree;
 mod pagerank;
 mod betweenness;
@@ -20,12 +21,34 @@ use vault_data::VaultGraph;
 
 /// Run all metrics in dependency order and write them into graph.nodes[*].metrics.
 pub fn compute_all(graph: &mut VaultGraph) {
-    compute_degree(graph);
-    compute_pagerank(graph, 0.85, 50);
-    compute_betweenness(graph, 500);
-    compute_kcore(graph);
-    compute_wcc(graph);
-    compute_louvain(graph, 10);
+    if graph.nodes.is_empty() {
+        graph.num_wcc = 0;
+        graph.num_communities = 0;
+        graph.community_levels = vec![Vec::new()];
+        return;
+    }
+
+    let csr = csr::GraphCsr::from_graph(graph);
+    let pr = pagerank::pagerank_from_csr(&csr, 0.85, 50);
+    let bc = betweenness::betweenness_from_csr(&csr, 500);
+    let kc = kcore::kcore_from_csr(&csr);
+    let (wcc, num_wcc) = wcc::wcc_from_csr(&csr);
+    let louv = louvain::louvain_from_csr(&csr, 10);
+
+    for (i, node) in graph.nodes.values_mut().enumerate() {
+        node.metrics.indegree = csr.in_deg[i];
+        node.metrics.outdegree = csr.out_deg[i];
+        node.metrics.degree = csr.in_deg[i] + csr.out_deg[i];
+        node.metrics.pagerank = pr[i];
+        node.metrics.betweenness = bc[i];
+        node.metrics.kcore = kc[i];
+        node.metrics.wcc = wcc[i];
+        node.metrics.community = louv.community[i];
+    }
+
+    graph.num_wcc = num_wcc;
+    graph.num_communities = louv.num_communities;
+    graph.community_levels = louv.community_levels;
 }
 
 #[cfg(test)]

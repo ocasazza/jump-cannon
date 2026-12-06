@@ -1,56 +1,57 @@
+use crate::csr::GraphCsr;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::collections::{HashMap, HashSet};
 use vault_data::VaultGraph;
 
-pub fn compute_louvain(graph: &mut VaultGraph, max_outer_iter: usize) {
-    let n_orig = graph.nodes.len();
+pub(crate) struct LouvainResult {
+    pub(crate) community: Vec<usize>,
+    pub(crate) num_communities: usize,
+    pub(crate) community_levels: Vec<Vec<u32>>,
+}
+
+pub(crate) fn louvain_from_csr(csr: &GraphCsr, max_outer_iter: usize) -> LouvainResult {
+    let n_orig = csr.n;
     if n_orig == 0 {
-        // Honor the "always at least one level" invariant even with no nodes:
-        // a single, empty per-node level.
-        graph.community_levels = vec![Vec::new()];
-        return;
+        return LouvainResult {
+            community: Vec::new(),
+            num_communities: 0,
+            community_levels: vec![Vec::new()],
+        };
     }
 
-    // 1. Build initial undirected weighted adjacency from VaultGraph edges.
-    let ids: Vec<String> = graph.nodes.keys().cloned().collect();
-    let id_to_idx: HashMap<&str, usize> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (id.as_str(), i))
-        .collect();
-
-    let mut adj_raw: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_orig];
-    for edge in &graph.edges {
-        if let (Some(&si), Some(&ti)) = (
-            id_to_idx.get(edge.source.as_str()),
-            id_to_idx.get(edge.target.as_str()),
-        ) {
-            if si == ti {
-                continue;
+    // 1. Build initial undirected weighted adjacency from shared CSR,
+    //    dropping self-loops and collapsing parallel edges into summed weights.
+    let mut adj: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n_orig);
+    let mut scratch: Vec<u32> = Vec::new();
+    let mut total_weight = 0.0f64;
+    for i in 0..n_orig {
+        scratch.clear();
+        scratch.extend(
+            csr.undir_neighbors(i)
+                .iter()
+                .copied()
+                .filter(|&j| j as usize != i),
+        );
+        scratch.sort_unstable();
+        let mut row: Vec<(usize, f64)> = Vec::new();
+        for &j in &scratch {
+            let ju = j as usize;
+            total_weight += 1.0;
+            match row.last_mut() {
+                Some((last, acc)) if *last == ju => *acc += 1.0,
+                _ => row.push((ju, 1.0)),
             }
-            adj_raw[si].push((ti, 1.0));
-            adj_raw[ti].push((si, 1.0));
         }
+        adj.push(row);
     }
-
-    // Collapse parallel edges into a single weighted edge per neighbor.
-    let adj: Vec<Vec<(usize, f64)>> = adj_raw.into_iter().map(merge_sorted).collect();
 
     // Handle the no-edges case explicitly.
-    let total_weight: f64 = adj
-        .iter()
-        .flat_map(|nbrs| nbrs.iter().map(|(_, w)| *w))
-        .sum();
     if total_weight <= 0.0 {
-        for (i, id) in ids.iter().enumerate() {
-            if let Some(node) = graph.nodes.get_mut(id) {
-                node.metrics.community = i;
-            }
-        }
-        graph.num_communities = n_orig;
-        // Every node is its own community; a single level equal to `community`.
-        graph.community_levels = vec![(0..n_orig as u32).collect()];
-        return;
+        return LouvainResult {
+            community: (0..n_orig).collect(),
+            num_communities: n_orig,
+            community_levels: vec![(0..n_orig as u32).collect()],
+        };
     }
 
     // 2. Outer loop: alternate phase 1 + phase 2.
@@ -78,11 +79,7 @@ pub fn compute_louvain(graph: &mut VaultGraph, max_outer_iter: usize) {
         }
     }
 
-    // 3. Walk the level chain, snapshotting the cumulative community of every
-    //    original node after each recorded Louvain pass. `snapshots[j]` is the
-    //    compacted (0..k) community after applying `levels[0..=j]`; snapshots
-    //    get coarser as `j` increases (more merges applied), so `snapshots[0]`
-    //    is the finest recorded pass and `snapshots.last()` is the coarsest.
+    // 3. Walk the level chain, snapshotting cumulative communities per pass.
     let mut running: Vec<usize> = (0..n_orig).collect();
     let mut snapshots: Vec<Vec<usize>> = Vec::with_capacity(levels.len());
     for level in &levels {
@@ -92,11 +89,7 @@ pub fn compute_louvain(graph: &mut VaultGraph, max_outer_iter: usize) {
         snapshots.push(compact_community(&running));
     }
 
-    // 4. Assemble `community_levels` coarsest-first: level 0 is the coarsest
-    //    cumulative mapping (byte-identical to `community`), higher levels are
-    //    finer, and the last level is the first Louvain pass. If Louvain found
-    //    no improving move (no snapshots), emit a single trivial level where
-    //    each node is its own community.
+    // 4. Assemble `community_levels` coarsest-first.
     let community_levels: Vec<Vec<u32>> = if snapshots.is_empty() {
         vec![(0..n_orig as u32).collect()]
     } else {
@@ -107,21 +100,33 @@ pub fn compute_louvain(graph: &mut VaultGraph, max_outer_iter: usize) {
             .collect()
     };
 
-    // 5. Write back the coarsest level as the canonical `community` metric.
-    let final_comm = &community_levels[0];
-    for (i, id) in ids.iter().enumerate() {
-        if let Some(node) = graph.nodes.get_mut(id) {
-            node.metrics.community = final_comm[i] as usize;
-        }
-    }
-    // Compacted ids are contiguous 0..k, so the community count is max + 1.
-    graph.num_communities = final_comm
+    let community: Vec<usize> = community_levels[0].iter().map(|&c| c as usize).collect();
+    let num_communities = community_levels[0]
         .iter()
         .copied()
         .max()
         .map(|m| m as usize + 1)
         .unwrap_or(0);
-    graph.community_levels = community_levels;
+
+    LouvainResult {
+        community,
+        num_communities,
+        community_levels,
+    }
+}
+
+pub fn compute_louvain(graph: &mut VaultGraph, max_outer_iter: usize) {
+    if graph.nodes.is_empty() {
+        graph.community_levels = vec![Vec::new()];
+        return;
+    }
+    let csr = GraphCsr::from_graph(graph);
+    let result = louvain_from_csr(&csr, max_outer_iter);
+    for (i, node) in graph.nodes.values_mut().enumerate() {
+        node.metrics.community = result.community[i];
+    }
+    graph.num_communities = result.num_communities;
+    graph.community_levels = result.community_levels;
 }
 
 /// Phase 1: each node is moved to the neighbor community that maximizes

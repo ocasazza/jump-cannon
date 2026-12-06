@@ -206,10 +206,12 @@ impl GraphSnapshot {
         let st_idx = progress.stage("Building full-text search index");
         let doc_count = search_documents.len();
         progress.advance(st_idx, None, &format!("{doc_count} documents"));
-        let search_index =
-            SearchIndex::build(&schema, &search_documents).map_err(|error| ImportError::Map {
-                message: format!("build discovery index: {error:#}"),
-            })?;
+        let search_index = SearchIndex::build_with_indices(&schema, &search_documents, |id| {
+            graph.nodes.get_index_of(id).map(|i| i as u32)
+        })
+        .map_err(|error| ImportError::Map {
+            message: format!("build discovery index: {error:#}"),
+        })?;
         progress.finish(st_idx);
 
         // --- Meta summary (before dropping search_documents) ---
@@ -242,7 +244,6 @@ impl GraphSnapshot {
                 }
             }
         }
-
         static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
         let revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         assert_ne!(revision, 0, "graph revision counter exhausted");
