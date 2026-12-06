@@ -2522,7 +2522,9 @@ async fn graph_layout_stream(
         )
             .into_response();
     };
-    let broker = s.inner.compute_broker.clone();
+    // Created before the upgrade so a failed or abandoned upgrade still
+    // releases the subscriber refcount.
+    let guard = UnsubOnDrop(s.inner.compute_broker.clone());
     let generation = sel.generation;
     ws.on_upgrade(move |socket| {
         layout_stream_loop(
@@ -2531,9 +2533,20 @@ async fn graph_layout_stream(
             latest_frame,
             graph_revision,
             generation,
-            broker,
+            guard,
         )
     })
+}
+
+/// Releases one `/graph/layout/stream` subscriber (aborting the worker
+/// Subscribe when it was the last) when dropped.
+struct UnsubOnDrop(crate::compute_broker::ComputeBroker);
+
+impl Drop for UnsubOnDrop {
+    fn drop(&mut self) {
+        let broker = self.0.clone();
+        tokio::spawn(async move { broker.unsubscribe().await });
+    }
 }
 
 async fn layout_stream_loop(
@@ -2542,22 +2555,8 @@ async fn layout_stream_loop(
     latest_frame: Option<graph_compute::proto::PositionDelta>,
     graph_revision: u64,
     selection_generation: u64,
-    broker: crate::compute_broker::ComputeBroker,
+    _guard: UnsubOnDrop,
 ) {
-    // Unsubscribe when this WS task exits (aborts forwarder if last).
-    struct UnsubOnDrop(crate::compute_broker::ComputeBroker);
-    impl Drop for UnsubOnDrop {
-        fn drop(&mut self) {
-            tokio::spawn({
-                let broker = self.0.clone();
-                async move {
-                    broker.unsubscribe().await;
-                }
-            });
-        }
-    }
-    let _guard = UnsubOnDrop(broker);
-
     // Send the latest cached frame first so the subscriber sees the
     // current layout immediately.
     if let Some(frame) = latest_frame {
@@ -2577,31 +2576,33 @@ async fn layout_stream_loop(
     let mut tick = tokio::time::interval(period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Drain the receiver to the latest frame before each send.
+    // Drain the receiver to the latest frame before each send. Socket reads
+    // only detect a closed client, which a halted worker never reveals by send.
     loop {
-        let frame = 'drain: loop {
-            let mut frame = match rx.recv().await {
-                Ok(f) => f,
-                Err(RecvError::Lagged(n)) => {
-                    tracing::warn!(skipped = n, "ws subscriber lagged; skipping to newest");
-                    continue;
-                }
-                Err(RecvError::Closed) => return,
-            };
-            // Drain any additional frames queued since recv().
-            loop {
-                match rx.try_recv() {
-                    Ok(f) => frame = f,
-                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
-                        tracing::warn!(skipped = n, "ws subscriber lagged; skipping to newest");
-                        // try_recv flushed the queue — go back to recv() to re-await.
-                        continue 'drain;
-                    }
-                    Err(_) => break,
-                }
-            }
-            break frame;
+        let first = tokio::select! {
+            r = rx.recv() => r,
+            m = socket.recv() => match m {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                Some(Ok(_)) => continue,
+            },
         };
+        let mut frame = match first {
+            Ok(f) => f,
+            Err(RecvError::Lagged(n)) => {
+                tracing::warn!(skipped = n, "ws subscriber lagged; skipping to newest");
+                continue;
+            }
+            Err(RecvError::Closed) => return,
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(f) => frame = f,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                    tracing::warn!(skipped = n, "ws subscriber lagged; skipping to newest");
+                }
+                Err(_) => break,
+            }
+        }
 
         let Ok(buf) = encode_layout_frame(&frame, graph_revision, selection_generation) else {
             tracing::warn!(

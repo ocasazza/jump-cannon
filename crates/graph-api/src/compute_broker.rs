@@ -211,6 +211,9 @@ impl ComputeBroker {
             Ok(Ok(response)) => {
                 let health = response.into_inner();
                 status.worker_ok = health.ok;
+                // No Subscribe stream is held while no WebSocket client watches;
+                // a reachable worker still counts as connected.
+                status.connected |= health.ok;
                 status.requested_layout_id = health.requested_layout_id;
                 status.effective_layout_id = health.effective_layout_id;
                 status.fallback_reason =
@@ -245,7 +248,7 @@ impl ComputeBroker {
             generation: 1,
         };
 
-        self.spawn_forwarder(url, tx).await;
+        self.spawn_forwarder_if_watched(url, tx).await;
         Ok(())
     }
 
@@ -296,7 +299,7 @@ impl ComputeBroker {
         // LoadGraph clears the worker's active engine. Restarting Subscribe
         // both re-initializes it and binds the stream to the new revision.
         if let Some(tx) = self.inner.tx.read().await.as_ref().cloned() {
-            self.spawn_forwarder(url, tx).await;
+            self.spawn_forwarder_if_watched(url, tx).await;
         }
         Ok(resp.n_nodes)
     }
@@ -366,8 +369,19 @@ impl ComputeBroker {
             }
         };
 
-        self.spawn_forwarder(url, tx).await;
+        self.spawn_forwarder_if_watched(url, tx).await;
         Ok(update)
+    }
+
+    /// Hold the worker's Subscribe stream only while a WebSocket client
+    /// watches: the worker steps only for live receivers. With none, drop any
+    /// forwarder; the first `subscribe` dials with the then-current selection.
+    async fn spawn_forwarder_if_watched(&self, url: String, tx: broadcast::Sender<PositionDelta>) {
+        if self.inner.ws_count.load(Ordering::Acquire) > 0 {
+            self.spawn_forwarder(url, tx).await;
+        } else if let Some(old) = self.inner.forwarder.lock().await.take() {
+            old.abort();
+        }
     }
 
     /// (Re)spawn the reconnecting forwarder task, aborting any previous one.
@@ -624,10 +638,12 @@ impl ComputeBroker {
     pub async fn unsubscribe(&self) {
         let prev = self.inner.ws_count.fetch_sub(1, Ordering::Relaxed);
         if prev == 1 {
-            // Last subscriber gone — abort the forwarder.
             let mut fwd = self.inner.forwarder.lock().await;
-            if let Some(handle) = fwd.take() {
-                handle.abort();
+            // A subscriber that arrived meanwhile owns the new forwarder.
+            if self.inner.ws_count.load(Ordering::Acquire) == 0 {
+                if let Some(handle) = fwd.take() {
+                    handle.abort();
+                }
             }
         }
     }
