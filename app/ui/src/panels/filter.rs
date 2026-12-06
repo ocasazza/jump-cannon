@@ -13,7 +13,9 @@
 //! command palette. User-facing settings continue to persist under
 //! `jc_filter_v1` so v1 state can be upgraded in place.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use dioxus::prelude::*;
 use futures::future::join_all;
@@ -141,10 +143,90 @@ fn load() -> Persisted {
 pub(crate) static QUERY: GlobalSignal<QueryModel> = Signal::global(|| load().query);
 pub(crate) static BEHAVIOR: GlobalSignal<FilterBehavior> = Signal::global(|| load().behavior);
 /// `None` = fetch in flight (or not started); `Some(Err)` = fetch failed.
-pub(crate) static FIELD_INDEX: GlobalSignal<Option<Result<FieldIndex, String>>> =
+pub(crate) static FIELD_INDEX: GlobalSignal<Option<Result<Arc<FieldIndex>, String>>> =
     Signal::global(|| None);
 static FIELD_INDEX_STARTED: GlobalSignal<bool> = Signal::global(|| false);
 static FIELD_INDEX_SESSION: GlobalSignal<u64> = Signal::global(|| 0);
+
+#[derive(Default)]
+struct SharedMetaSummary {
+    session: u64,
+    value: Option<Arc<FieldIndex>>,
+    in_flight: bool,
+    waiters: Vec<futures::channel::oneshot::Sender<Result<Arc<FieldIndex>, String>>>,
+}
+
+thread_local! {
+    static SHARED_FIELD_INDEX: RefCell<SharedMetaSummary> = RefCell::new(SharedMetaSummary::default());
+}
+
+/// Return the already-decoded `/graph/meta_summary` index for the current
+/// graph session, if present. Safe to call from detached futures.
+pub(crate) fn cached_field_index() -> Option<Arc<FieldIndex>> {
+    SHARED_FIELD_INDEX.with(|c| c.borrow().value.clone())
+}
+
+/// Single-flight `/graph/meta_summary` fetch + decode shared between the
+/// Filter and Style panels so the 5+ MB payload is only fetched and decoded once.
+pub(crate) async fn fetch_shared_field_index() -> Result<Arc<FieldIndex>, String> {
+    enum Action {
+        Cached(Arc<FieldIndex>),
+        Wait(futures::channel::oneshot::Receiver<Result<Arc<FieldIndex>, String>>),
+        Fetch(u64),
+    }
+
+    let action = SHARED_FIELD_INDEX.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(arc) = &cache.value {
+            return Action::Cached(arc.clone());
+        }
+        if cache.in_flight {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            cache.waiters.push(tx);
+            return Action::Wait(rx);
+        }
+        cache.in_flight = true;
+        Action::Fetch(cache.session)
+    });
+
+    match action {
+        Action::Cached(arc) => Ok(arc),
+        Action::Wait(rx) => rx
+            .await
+            .unwrap_or_else(|_| Err("meta_summary fetch canceled".to_string())),
+        Action::Fetch(session) => {
+            let fetched = get_proto::<proto::MetaSummary>("/graph/meta_summary").await;
+            let result = match fetched {
+                Ok(m) => {
+                    tracing::info!(
+                        "[filter] meta_summary: {} fields, {} buckets",
+                        m.fields.len(),
+                        m.buckets.len()
+                    );
+                    Ok(Arc::new(FieldIndex::from_proto(&m)))
+                }
+                Err(e) => {
+                    tracing::warn!("[filter] meta_summary fetch failed: {e}");
+                    Err(crate::api::display_error(&e))
+                }
+            };
+            SHARED_FIELD_INDEX.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if cache.session != session {
+                    return;
+                }
+                cache.in_flight = false;
+                if let Ok(arc) = &result {
+                    cache.value = Some(arc.clone());
+                }
+                for tx in cache.waiters.drain(..) {
+                    let _ = tx.send(result.clone());
+                }
+            });
+            result
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum EvalPhase {
@@ -201,26 +283,18 @@ pub(crate) fn ensure_field_index(ctx: Ctx) {
     *FIELD_INDEX_STARTED.write() = true;
     let session = *FIELD_INDEX_SESSION.peek();
     spawn(async move {
-        let fetched = get_proto::<proto::MetaSummary>("/graph/meta_summary").await;
+        let fetched = fetch_shared_field_index().await;
         if *FIELD_INDEX_SESSION.peek() != session {
             return;
         }
         match fetched {
-            Ok(m) => {
-                tracing::info!(
-                    "[filter] meta_summary: {} fields, {} buckets",
-                    m.fields.len(),
-                    m.buckets.len()
-                );
-                *FIELD_INDEX.write() = Some(Ok(FieldIndex::from_proto(&m)));
+            Ok(fi) => {
+                *FIELD_INDEX.write() = Some(Ok(fi));
                 // Persisted filters can resolve now — re-push the mask.
                 sync_gpu();
             }
             Err(e) => {
-                tracing::warn!("[filter] meta_summary fetch failed: {e}");
-                // display_error: a building 503 carries the machine
-                // instruction body; log it raw, render the calm state.
-                *FIELD_INDEX.write() = Some(Err(crate::api::display_error(&e)));
+                *FIELD_INDEX.write() = Some(Err(e));
             }
         }
     });
@@ -230,6 +304,13 @@ pub(crate) fn ensure_field_index(ctx: Ctx) {
 /// The user's persisted query remains available when a new server graph is
 /// loaded, but no stale mask is allowed to survive the transition.
 pub(crate) fn reset_for_graph_session() {
+    SHARED_FIELD_INDEX.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.session = cache.session.wrapping_add(1);
+        cache.value = None;
+        cache.in_flight = false;
+        cache.waiters.clear();
+    });
     let next = FIELD_INDEX_SESSION.peek().wrapping_add(1);
     *FIELD_INDEX_SESSION.write() = next;
     *FIELD_INDEX_STARTED.write() = false;
@@ -308,7 +389,6 @@ pub(crate) fn use_query_evaluator(ctx: Ctx) {
 
         EVALUATION.write().phase = EvalPhase::Checking;
         let query_root = query.root().clone();
-        let facets = field_index.by_field;
         let session_epoch = graph_session.epoch;
         spawn(async move {
             gloo_timers::future::TimeoutFuture::new(220).await;
@@ -360,7 +440,8 @@ pub(crate) fn use_query_evaluator(ctx: Ctx) {
                 state.diagnostics = errors;
                 return;
             }
-            let output = filter_model::evaluate(&query_root, &facets, &matches, node_count);
+            let output =
+                filter_model::evaluate(&query_root, &field_index.by_field, &matches, node_count);
             apply_evaluation(generation, output);
         });
     });
@@ -560,7 +641,7 @@ pub fn panel(ctx: Ctx) -> Element {
     let catalog = index_snapshot
         .as_ref()
         .and_then(|result| result.as_ref().ok())
-        .map(field_catalog)
+        .map(|fi| field_catalog(fi))
         .unwrap_or_default();
     let index_note = match index_snapshot {
         None if server_backed => Some("Loading filterable fields…".to_string()),

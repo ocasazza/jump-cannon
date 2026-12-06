@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::panels::filter::FieldIndex;
 use crate::render;
-use crate::{proto, Ctx};
+use crate::Ctx;
 
 const STORE_KEY: &str = "jc_style_v1";
 
@@ -822,10 +822,9 @@ thread_local! {
     /// Keys the server answered 404 for. Its buffer set is fixed per graph,
     /// so one 404 is final: re-asking would be a permanent warning loop.
     static UNSERVED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// Importer facet index behind the primary-tag buckets. graph-api has no
-    /// `tag` metric buffer; `/graph/meta_summary` is the same facet source
-    /// the Nodes and Filter panels read.
-    static TAG_FACETS: RefCell<Option<FieldIndex>> = const { RefCell::new(None) };
+    /// Importer facet index behind the primary-tag buckets, shared with the
+    /// Filter panel so `/graph/meta_summary` is only fetched and decoded once.
+    static TAG_FACETS: RefCell<Option<std::sync::Arc<FieldIndex>>> = const { RefCell::new(None) };
     /// Edge kinds of the mounted server graph (`/graph/edge-kinds` +
     /// `.bin`), fetched once per graph session for `EdgeColorBy::Kind`.
     static EDGE_KINDS: RefCell<Option<crate::api::EdgeKinds>> = const { RefCell::new(None) };
@@ -847,7 +846,7 @@ thread_local! {
     /// `sizes_base` allocation address. The address changes when either we
     /// or a host rebuild (`mount_canvas` → `load`) replace the buffers, so
     /// a minimize → restore of the Graph panel re-triggers the recompute.
-    static LAST_APPLIED: Cell<Option<(StyleState, u32, usize)>> = const { Cell::new(None) };
+    static LAST_APPLIED: Cell<Option<(StyleState, u32, usize, u64)>> = const { Cell::new(None) };
     /// Selected node index + last panel render time, mirrored so the loop
     /// can re-push the selection emphasis / search-dim overlay after a
     /// recompute (the egui app forces this via `prev_selected_hash = None`).
@@ -1147,49 +1146,47 @@ fn insert_metric(key: &str, v: Vec<f32>) {
 /// Live node count of the loaded render host — the length the categorical
 /// buffers must reach before the builders will use them.
 fn host_node_count() -> Option<usize> {
-    render::with_host(|h| {
-        let (pipes, _) = h.pipes_and_queue();
-        pipes.is_loaded().then(|| pipes.n_nodes() as usize)
-    })
-    .flatten()
+    render::inspect_host(|h| h.pipes.is_loaded().then(|| h.pipes.n_nodes() as usize)).flatten()
 }
 
-/// Materialize the primary-tag buckets into the metric cache. graph-api
-/// serves no `tag` buffer, so the buckets come from the importer facet index
-/// (`/graph/meta_summary`), fetched once per graph session. Re-derives when
-/// the host's node count outgrows the cached buffer.
+/// Materialize primary-tag buckets into the metric cache by reusing the
+/// Filter panel's shared `/graph/meta_summary` fetch and decoded `FieldIndex`.
 fn ensure_tag_metric() {
     let facets_ready = TAG_FACETS.with(|c| c.borrow().is_some());
     if !facets_ready {
-        let tag_key_str = TAG_KEY.to_string();
-        if PENDING.with(|p| !p.borrow_mut().insert(tag_key_str.clone())) {
-            return;
-        }
-        let session = METRICS_SESSION.with(Cell::get);
-        wasm_bindgen_futures::spawn_local(async move {
-            let fetched = crate::api::get_proto::<proto::MetaSummary>("/graph/meta_summary").await;
-            if !current_session(session) {
+        if let Some(cached) = crate::panels::filter::cached_field_index() {
+            TAG_FACETS.with(|c| *c.borrow_mut() = Some(cached));
+        } else {
+            let tag_key_str = TAG_KEY.to_string();
+            if PENDING.with(|p| !p.borrow_mut().insert(tag_key_str.clone())) {
                 return;
             }
-            match fetched {
-                Ok(m) => {
-                    TAG_FACETS.with(|c| *c.borrow_mut() = Some(FieldIndex::from_proto(&m)));
-                    PENDING.with(|p| {
-                        p.borrow_mut().remove(&tag_key_str);
-                    });
-                    ensure_tag_metric();
-                    apply_now();
+            let session = METRICS_SESSION.with(Cell::get);
+            wasm_bindgen_futures::spawn_local(async move {
+                let fetched = crate::panels::filter::fetch_shared_field_index().await;
+                if !current_session(session) {
+                    return;
                 }
-                Err(e) => {
-                    tracing::warn!("[style] tag facets: {e}");
-                    gloo_timers::future::TimeoutFuture::new(15_000).await;
-                    PENDING.with(|p| {
-                        p.borrow_mut().remove(&tag_key_str);
-                    });
+                match fetched {
+                    Ok(index) => {
+                        TAG_FACETS.with(|c| *c.borrow_mut() = Some(index));
+                        PENDING.with(|p| {
+                            p.borrow_mut().remove(&tag_key_str);
+                        });
+                        ensure_tag_metric();
+                        apply_now();
+                    }
+                    Err(e) => {
+                        tracing::warn!("[style] tag facets: {e}");
+                        gloo_timers::future::TimeoutFuture::new(15_000).await;
+                        PENDING.with(|p| {
+                            p.borrow_mut().remove(&tag_key_str);
+                        });
+                    }
                 }
-            }
-        });
-        return;
+            });
+            return;
+        }
     }
     let Some(n) = host_node_count() else {
         return;
@@ -1281,9 +1278,23 @@ fn ensure_edge_kinds() {
 /// recompute is gated on the (style, metrics-gen, buffer-address) key.
 fn apply_now() {
     let style = STYLE_MIRROR.with(Cell::get);
+    let gen = METRICS_GEN.with(Cell::get);
+    let mount_gen = render::mount_generation();
+    // Bail out via `inspect_host` when nothing changed so the 1 Hz poll loop
+    // does not invalidate the canvas or re-upload region map state while idle.
+    let Some(buf_ptr) = render::inspect_host(|h| {
+        h.pipes
+            .is_loaded()
+            .then(|| h.pipes.sizes_base().as_ptr() as usize)
+    })
+    .flatten() else {
+        return;
+    };
+    if LAST_APPLIED.with(Cell::get) == Some((style, gen, buf_ptr, mount_gen)) {
+        return;
+    }
     let recomputed = METRICS_TL.with(|cache| {
         let metrics = cache.borrow();
-        let gen = METRICS_GEN.with(Cell::get);
         render::with_host(|h| {
             let (pipes, queue, device) = h.pipes_queue_device();
             if !pipes.is_loaded() {
@@ -1299,7 +1310,6 @@ fn apply_now() {
             );
             pipes.set_shader_intensity(style.shader_intensity);
 
-            // Apply region map settings unconditionally so mode/radius/alpha changes apply
             let palette: Vec<[f32; 4]> = palette_table(style.palette)
                 .iter()
                 .map(|&[r, g, b]| [r, g, b, 1.0])
@@ -1312,11 +1322,6 @@ fn apply_now() {
                 outline: style.region_outline,
                 palette,
             });
-
-            let buf_ptr = pipes.sizes_base().as_ptr() as usize;
-            if LAST_APPLIED.with(Cell::get) == Some((style, gen, buf_ptr)) {
-                return false;
-            }
 
             let n = pipes.n_nodes() as usize;
             let mv = metrics_view(&metrics, &style);
@@ -1415,7 +1420,7 @@ fn apply_now() {
                 pipes.update_edge_colors(queue, edge_colors);
             }
             let new_ptr = pipes.sizes_base().as_ptr() as usize;
-            LAST_APPLIED.with(|c| c.set(Some((style, gen, new_ptr))));
+            LAST_APPLIED.with(|c| c.set(Some((style, gen, new_ptr, mount_gen))));
             true
         })
         .unwrap_or(false)

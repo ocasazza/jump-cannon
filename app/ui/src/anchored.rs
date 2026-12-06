@@ -277,10 +277,30 @@ struct Timing {
     /// generation so a canvas rebuild re-pushes the dim mask, plus the
     /// metric version so a late community-metric arrival does too.
     pushed: Option<(Option<u32>, FocusMode, u64, u64, u64)>,
+    /// Last (hovered_node, hovered_edge, mount_generation) pushed to the GPU.
+    hover_feedback: (Option<u32>, Option<u32>, u64),
 }
 
 thread_local! {
     static TIMING: RefCell<Timing> = RefCell::new(Timing::default());
+}
+
+fn push_hover_feedback(node: Option<u32>, edge: Option<u32>) {
+    let gen = render::mount_generation();
+    let changed = TIMING.with(|t| {
+        let mut t = t.borrow_mut();
+        let (prev_n, prev_e, prev_gen) = t.hover_feedback;
+        if prev_n == node && prev_e == edge && (prev_gen == gen || (node.is_none() && edge.is_none())) {
+            t.hover_feedback.2 = gen;
+            false
+        } else {
+            t.hover_feedback = (node, edge, gen);
+            true
+        }
+    });
+    if changed {
+        render::set_hover_feedback(node, edge);
+    }
 }
 
 // --- canvas-event entry points (called from graph_canvas.rs handlers) ----------
@@ -320,7 +340,7 @@ pub(crate) fn hover_at(x: f32, y: f32) {
         if HOVER_IDX.peek().is_some() {
             *HOVER_IDX.write() = None;
         }
-        render::set_hover_feedback(None, None);
+        push_hover_feedback(None, None);
         return;
     }
     let now = js_sys::Date::now();
@@ -344,13 +364,13 @@ pub(crate) fn hover_at(x: f32, y: f32) {
             // Hovering — cancel any pending clear timer. Node hover takes
             // priority over edge hover.
             TIMING.with(|t| t.borrow_mut().hover_clear_at = None);
-            render::set_hover_feedback(Some(idx), None);
+            push_hover_feedback(Some(idx), None);
         }
         None => {
             // Fall back to edge picking — only highlights when no node is
             // under the cursor. Node hover focus holds for HOVER_HOLD_MS.
             let edge = render::pick_edge(x, y);
-            render::set_hover_feedback(*HOVER_IDX.peek(), edge);
+            push_hover_feedback(*HOVER_IDX.peek(), edge);
             arm_hover_clear(now);
         }
     }
@@ -373,7 +393,7 @@ pub(crate) fn canvas_click(x: f32, y: f32) -> Option<u32> {
             if HOVER_IDX.peek().is_some() {
                 *HOVER_IDX.write() = None;
             }
-            render::set_hover_feedback(None, None);
+            push_hover_feedback(None, None);
             Some(idx)
         }
         None => {
@@ -389,7 +409,7 @@ pub(crate) fn canvas_click(x: f32, y: f32) -> Option<u32> {
 /// focus (and the rim) holds for HOVER_HOLD_MS, so a quick gap between
 /// two nodes doesn't flash everything bright.
 pub(crate) fn canvas_leave() {
-    render::set_hover_feedback(*HOVER_IDX.peek(), None);
+    push_hover_feedback(*HOVER_IDX.peek(), None);
     arm_hover_clear(js_sys::Date::now());
 }
 
@@ -526,7 +546,7 @@ fn drive(ctx: Ctx) {
     });
     if clear && HOVER_IDX.peek().is_some() {
         *HOVER_IDX.write() = None;
-        render::set_hover_feedback(None, None);
+        push_hover_feedback(None, None);
     }
 
     tick_hover_hint(ctx, now);
