@@ -134,8 +134,8 @@ struct Gpu {
     positions_buf_b: wgpu::Buffer,
     _old_force_buf: wgpu::Buffer,
     _force_buf: wgpu::Buffer,
-    _edges_buf: wgpu::Buffer,
-    _edge_weights_buf: wgpu::Buffer,
+    _edge_offsets_buf: wgpu::Buffer,
+    _neighbors_buf: wgpu::Buffer,
     _degrees_buf: wgpu::Buffer,
     params_buf: wgpu::Buffer,
     stats_buf: wgpu::Buffer,
@@ -260,31 +260,31 @@ impl LayoutEngine for Fa2BhEngine {
         // on the first pass, so step-1 swing = |F| and traction = |F|/2).
         let old_force = vec![0.0f32; n.max(1) * 4];
 
-        // Synthesize edges + per-node degree from CSR (same as fa2-brute).
-        let mut edges_pairs: Vec<[u32; 2]> = Vec::new();
-        let mut weights: Vec<f32> = Vec::new();
+        // Synthesize per-node degrees from the symmetrized CSR (same as fa2-brute).
         let mut degrees: Vec<u32> = vec![0u32; n.max(1)];
         for v in 0..n {
             let start = graph.offsets[v] as usize;
             let end = graph.offsets[v + 1] as usize;
             for e in start..end {
                 let u = graph.neighbors[e];
-                let v_u = v as u32;
-                if v_u == u {
+                if v as u32 == u {
                     continue;
                 }
                 degrees[v] += 1;
-                if v_u < u {
-                    edges_pairs.push([v_u, u]);
-                    weights.push(1.0);
-                }
             }
         }
-        let n_edges = edges_pairs.len() as u32;
-        if edges_pairs.is_empty() {
-            edges_pairs.push([0, 0]);
-            weights.push(1.0);
-        }
+        // Upload CSR directly: offsets (n+1) + neighbors (m directed entries).
+        let csr_offsets = if graph.offsets.is_empty() {
+            vec![0u32; 2]
+        } else {
+            graph.offsets.clone()
+        };
+        let csr_neighbors = if graph.neighbors.is_empty() {
+            vec![0u32; 1]
+        } else {
+            graph.neighbors.clone()
+        };
+        let n_edges = csr_neighbors.len() as u32;
 
         // Barnes-Hut per-body mass = degree + 1 (the FA2 repulsion weight). A
         // tree cell's COM mass is the sum of these over its bodies, so the
@@ -322,14 +322,14 @@ impl LayoutEngine for Fa2BhEngine {
             contents: bytemuck::cast_slice(&old_force),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        let edges_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fa2bh_edges"),
-            contents: bytemuck::cast_slice(&edges_pairs),
+        let edge_offsets_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fa2bh_edge_offsets"),
+            contents: bytemuck::cast_slice(&csr_offsets),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let edge_weights_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fa2bh_edge_weights"),
-            contents: bytemuck::cast_slice(&weights),
+        let neighbors_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fa2bh_neighbors"),
+            contents: bytemuck::cast_slice(&csr_neighbors),
             usage: wgpu::BufferUsages::STORAGE,
         });
         let degrees_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -425,8 +425,8 @@ impl LayoutEngine for Fa2BhEngine {
             entries: &[
                 storage_ro(0), // positions_in (read-only this step)
                 storage_rw(1), // old_force (F_{t-1})
-                storage_ro(2), // edges
-                storage_ro(3), // edge_weights
+                storage_ro(2), // edge_offsets (CSR)
+                storage_ro(3), // neighbors (CSR)
                 uniform(4),    // params
                 storage_ro(5), // degrees
                 storage_ro(6), // oct_nodes
@@ -473,11 +473,11 @@ impl LayoutEngine for Fa2BhEngine {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: edges_buf.as_entire_binding(),
+                        resource: edge_offsets_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: edge_weights_buf.as_entire_binding(),
+                        resource: neighbors_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
@@ -522,8 +522,8 @@ impl LayoutEngine for Fa2BhEngine {
             positions_buf_b,
             _old_force_buf: old_force_buf,
             _force_buf: force_buf,
-            _edges_buf: edges_buf,
-            _edge_weights_buf: edge_weights_buf,
+            _edge_offsets_buf: edge_offsets_buf,
+            _neighbors_buf: neighbors_buf,
             _degrees_buf: degrees_buf,
             params_buf,
             stats_buf,

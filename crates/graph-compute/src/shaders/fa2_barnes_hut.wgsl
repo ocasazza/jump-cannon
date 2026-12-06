@@ -24,11 +24,11 @@
 //
 // Bindings (group 0) — superset of force_atlas2.wgsl; the shared bindings keep
 // the same slots so the host buffer-build code is shared, binding 6 adds the
-// tree and 8/9 the force/stats pair the adaptive-speed split needs:
+// tree and 7/8/9 the positions_out/force/stats that the adaptive-speed split needs:
 //   0  positions     read         array<vec4<f32>>  (xyz, _pad) — step input
 //   1  old_force     read_write   array<vec4<f32>>  F_{t-1} (xyz, _pad)
-//   2  edges         read         array<vec2<u32>>  (src, tgt)
-//   3  edge_weights  read         array<f32>
+//   2  edge_offsets  read         array<u32>        CSR offsets (n_nodes+1)
+//   3  neighbors     read         array<u32>        CSR neighbor indices
 //   4  params        uniform      Fa2Params
 //   5  degrees       read         array<u32>
 //   6  oct_nodes     read         array<OctNode>    (host-built Barnes-Hut tree)
@@ -82,8 +82,8 @@ struct OctNode {
 @group(0) @binding(0) var<storage, read>       positions:     array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> positions_out: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> old_force:    array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read>       edges:        array<vec2<u32>>;
-@group(0) @binding(3) var<storage, read>       edge_weights: array<f32>;
+@group(0) @binding(2) var<storage, read>       edge_offsets: array<u32>;
+@group(0) @binding(3) var<storage, read>       neighbors:    array<u32>;
 @group(0) @binding(4) var<uniform>             params:       Fa2Params;
 @group(0) @binding(5) var<storage, read>       degrees:      array<u32>;
 @group(0) @binding(6) var<storage, read>       oct_nodes:    array<OctNode>;
@@ -155,24 +155,16 @@ fn fa2_force(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // ---- Attraction (linear scan over edges) — identical to force_atlas2.wgsl
+    // ---- Attraction (CSR neighbor iteration) — identical to force_atlas2.wgsl
     let ewi = params.edge_weight_influence;
-    for (var e: u32 = 0u; e < params.n_edges; e = e + 1u) {
-        let edge = edges[e];
-        var other: u32 = 0u;
-        var touched = false;
-        if (edge.x == i) {
-            other = edge.y;
-            touched = true;
-        } else if (edge.y == i) {
-            other = edge.x;
-            touched = true;
-        }
-        if (!touched) { continue; }
+    let end = edge_offsets[i + 1u];
+    for (var e: u32 = edge_offsets[i]; e < end; e = e + 1u) {
+        let other = neighbors[e];
+        if (other == i) { continue; } // self-loop guard
         let pos_o = positions[other].xyz;
         let d = pos_o - pos_i;
         let r = max(length(d), 1.0e-3);
-        let w = pow(max(edge_weights[e], 1.0e-6), ewi);
+        let w = pow(max(1.0, 1.0e-6), ewi);
         var att = w;
         if (params.lin_log_mode != 0u) {
             att = w * log(1.0 + r) / r;

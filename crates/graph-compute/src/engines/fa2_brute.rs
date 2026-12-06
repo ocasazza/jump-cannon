@@ -105,8 +105,8 @@ struct Gpu {
     positions_buf: wgpu::Buffer,
     _old_force_buf: wgpu::Buffer,
     _force_buf: wgpu::Buffer,
-    _edges_buf: wgpu::Buffer,
-    _edge_weights_buf: wgpu::Buffer,
+    _edge_offsets_buf: wgpu::Buffer,
+    _neighbors_buf: wgpu::Buffer,
     _degrees_buf: wgpu::Buffer,
     params_buf: wgpu::Buffer,
     stats_buf: wgpu::Buffer,
@@ -219,32 +219,35 @@ impl LayoutEngine for Fa2BruteEngine {
         // on the first pass, so step-1 swing = |F| and traction = |F|/2).
         let old_force = vec![0.0f32; n.max(1) * 4];
 
-        // Synthesize edges from CSR. Emit each undirected pair once (src < tgt)
-        // because the shader's attraction loop matches either endpoint.
-        let mut edges_pairs: Vec<[u32; 2]> = Vec::new();
-        let mut weights: Vec<f32> = Vec::new();
+        // Synthesize per-node degrees from the symmetrized CSR (same as before).
         let mut degrees: Vec<u32> = vec![0u32; n.max(1)];
         for v in 0..n {
             let start = graph.offsets[v] as usize;
             let end = graph.offsets[v + 1] as usize;
             for e in start..end {
                 let u = graph.neighbors[e];
-                let v_u = v as u32;
-                if v_u == u {
+                if v as u32 == u {
                     continue;
                 }
                 degrees[v] += 1;
-                if v_u < u {
-                    edges_pairs.push([v_u, u]);
-                    weights.push(1.0);
-                }
             }
         }
-        let n_edges = edges_pairs.len() as u32;
-        if edges_pairs.is_empty() {
-            edges_pairs.push([0, 0]);
-            weights.push(1.0);
-        }
+        // Upload CSR directly: offsets (n+1) + neighbors (m directed entries).
+        // The symmetrized CSR already has both directions: neighbors[v] = u and
+        // neighbors[u] = v for each undirected edge (v,u), so iterating
+        // offsets[i]..offsets[i+1] visits each neighbor exactly once per node.
+        let csr_offsets = if graph.offsets.is_empty() {
+            vec![0u32; 2] // min 2 entries for offsets[i+1] read
+        } else {
+            graph.offsets.clone()
+        };
+        let csr_neighbors = if graph.neighbors.is_empty() {
+            vec![0u32; 1] // wgpu needs at least 1 element
+        } else {
+            graph.neighbors.clone()
+        };
+        // n_edges kept for params struct compatibility (unused by attraction now).
+        let n_edges = csr_neighbors.len() as u32;
 
         // ---- GPU buffers -------------------------------------------------
         let positions_byte_len = (positions_vec4.len() as u64) * 4;
@@ -266,14 +269,14 @@ impl LayoutEngine for Fa2BruteEngine {
             contents: bytemuck::cast_slice(&old_force),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        let edges_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fa2_edges"),
-            contents: bytemuck::cast_slice(&edges_pairs),
+        let edge_offsets_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fa2_edge_offsets"),
+            contents: bytemuck::cast_slice(&csr_offsets),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let edge_weights_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fa2_edge_weights"),
-            contents: bytemuck::cast_slice(&weights),
+        let neighbors_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fa2_neighbors"),
+            contents: bytemuck::cast_slice(&csr_neighbors),
             usage: wgpu::BufferUsages::STORAGE,
         });
         let degrees_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -356,8 +359,8 @@ impl LayoutEngine for Fa2BruteEngine {
             entries: &[
                 storage_rw(0), // positions (force pass reads; apply writes own node)
                 storage_rw(1), // old_force (F_{t-1})
-                storage_ro(2), // edges
-                storage_ro(3), // edge_weights
+                storage_ro(2), // edge_offsets (CSR)
+                storage_ro(3), // neighbors (CSR)
                 uniform(4),    // params
                 storage_ro(5), // degrees
                 storage_rw(6), // force (F_t)
@@ -401,11 +404,11 @@ impl LayoutEngine for Fa2BruteEngine {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: edges_buf.as_entire_binding(),
+                    resource: edge_offsets_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: edge_weights_buf.as_entire_binding(),
+                    resource: neighbors_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
@@ -435,8 +438,8 @@ impl LayoutEngine for Fa2BruteEngine {
             positions_buf,
             _old_force_buf: old_force_buf,
             _force_buf: force_buf,
-            _edges_buf: edges_buf,
-            _edge_weights_buf: edge_weights_buf,
+            _edge_offsets_buf: edge_offsets_buf,
+            _neighbors_buf: neighbors_buf,
             _degrees_buf: degrees_buf,
             params_buf,
             stats_buf,
@@ -581,5 +584,227 @@ fn build_params_raw(n_nodes: u32, n_edges: u32, s: &Fa2Settings, speed: f32) -> 
         prevent_overlap: s.prevent_overlap as u32,
         speed,
         max_displacement: s.max_displacement,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sim::CsrGraph;
+
+    /// CPU replica of the original edge-scan attraction (old `force_atlas2.wgsl`
+    /// before the CSR change): loop over all edge pairs, match either endpoint,
+    /// apply the FA2 attraction formula.
+    fn attraction_edge_scan(
+        pos: &[[f32; 4]],
+        edges: &[[u32; 2]],
+        edge_weights: &[f32],
+        i: usize,
+        ewi: f32,
+        lin_log_mode: bool,
+    ) -> [f32; 3] {
+        let pi = &pos[i];
+        let mut f = [0.0f32; 3];
+        for (e_idx, edge) in edges.iter().enumerate() {
+            let other = if edge[0] == i as u32 {
+                edge[1] as usize
+            } else if edge[1] == i as u32 {
+                edge[0] as usize
+            } else {
+                continue;
+            };
+            let po = &pos[other];
+            let dx = po[0] - pi[0];
+            let dy = po[1] - pi[1];
+            let dz = po[2] - pi[2];
+            let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0e-3);
+            let w = edge_weights[e_idx].max(1.0e-6).powf(ewi);
+            let att = if lin_log_mode { w * (1.0 + r).ln() / r } else { w };
+            f[0] += dx * att;
+            f[1] += dy * att;
+            f[2] += dz * att;
+        }
+        f
+    }
+
+    /// CPU replica of the new CSR attraction (post-change `force_atlas2.wgsl`):
+    /// per-node iteration over CSR neighbor range.
+    fn attraction_csr(
+        pos: &[[f32; 4]],
+        offsets: &[u32],
+        neighbors: &[u32],
+        i: usize,
+        ewi: f32,
+        lin_log_mode: bool,
+    ) -> [f32; 3] {
+        let pi = &pos[i];
+        let mut f = [0.0f32; 3];
+        let start = offsets[i] as usize;
+        let end = offsets[i + 1] as usize;
+        for e in start..end {
+            let other = neighbors[e] as usize;
+            if other == i {
+                continue;
+            }
+            let po = &pos[other];
+            let dx = po[0] - pi[0];
+            let dy = po[1] - pi[1];
+            let dz = po[2] - pi[2];
+            let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0e-3);
+            // Edge weight defaults to 1.0 from the host (no weight array).
+            let w = 1.0f32.powf(ewi);
+            let att = if lin_log_mode { w * (1.0 + r).ln() / r } else { w };
+            f[0] += dx * att;
+            f[1] += dy * att;
+            f[2] += dz * att;
+        }
+        f
+    }
+
+    /// Build a small irregular graph with hubs, isolated nodes, and a self-loop.
+    /// The CSR is a proper symmetrized adjacency: each undirected edge (v,u)
+    /// appears exactly twice (v→u and u→v), and self-loops appear as a single
+    /// directed entry (the host filters them from degrees but the shader guards).
+    fn irregular_graph() -> CsrGraph {
+        // Nodes: 0 (hub), 1-3 (spokes of 0), 4 (isolated), 5 (edge to 0 + self-loop)
+        // Properly symmetrized directed neighbor list:
+        //   0: 1, 2, 3, 5    (hub)
+        //   1: 0
+        //   2: 0
+        //   3: 0
+        //   4: (none)        (isolated)
+        //   5: 0, 5           (edge to 0 + self-loop; self-loop appears once)
+        let mut offsets = Vec::new();
+        let mut neighbors = Vec::new();
+        offsets.push(neighbors.len() as u32);
+        neighbors.extend_from_slice(&[1, 2, 3, 5]);
+        offsets.push(neighbors.len() as u32);
+        neighbors.push(0);
+        offsets.push(neighbors.len() as u32);
+        neighbors.push(0);
+        offsets.push(neighbors.len() as u32);
+        neighbors.push(0);
+        offsets.push(neighbors.len() as u32);
+        // node 4: isolated
+        offsets.push(neighbors.len() as u32);
+        neighbors.extend_from_slice(&[0, 5]); // 5→0 (reverse of 0→5) + self-loop
+        offsets.push(neighbors.len() as u32);
+        CsrGraph {
+            n_nodes: 6,
+            offsets,
+            neighbors,
+        }
+    }
+
+    /// Build `edges_pairs` + `weights` from a CSR the same way the old host
+    /// code did (one undirected pair per v<u, no self-loops).
+    fn csr_to_edge_pairs(g: &CsrGraph) -> (Vec<[u32; 2]>, Vec<f32>) {
+        let n = g.n_nodes as usize;
+        let mut pairs = Vec::new();
+        let mut weights = Vec::new();
+        for v in 0..n {
+            let start = g.offsets[v] as usize;
+            let end = g.offsets[v + 1] as usize;
+            for e in start..end {
+                let u = g.neighbors[e];
+                if v as u32 == u {
+                    continue;
+                }
+                if (v as u32) < u {
+                    pairs.push([v as u32, u]);
+                    weights.push(1.0);
+                }
+            }
+        }
+        if pairs.is_empty() {
+            pairs.push([0, 0]);
+            weights.push(1.0);
+        }
+        (pairs, weights)
+    }
+
+    #[test]
+    fn csr_attraction_matches_edge_scan() {
+        let g = irregular_graph();
+        let (edges, weights) = csr_to_edge_pairs(&g);
+        let n = g.n_nodes as usize;
+
+        // Generate non-degenerate positions (spiral).
+        let ga = std::f32::consts::PI * (3.0 - 5.0f32.sqrt());
+        let mut pos = Vec::with_capacity(n);
+        for i in 0..n {
+            let r = (i as f32 + 1.0).sqrt();
+            let a = i as f32 * ga;
+            pos.push([r * a.cos(), r * a.sin(), 0.0, 0.0]);
+        }
+
+        // Test with default ewi=1.0, lin_log off.
+        let ewi = 1.0f32;
+        let lin_log = false;
+        let mut max_rel = 0.0f32;
+        for i in 0..n {
+            let old = attraction_edge_scan(&pos, &edges, &weights, i, ewi, lin_log);
+            let new = attraction_csr(&pos, &g.offsets, &g.neighbors, i, ewi, lin_log);
+            for k in 0..3 {
+                let denom = old[k].abs().max(1.0e-6);
+                max_rel = max_rel.max((new[k] - old[k]).abs() / denom);
+            }
+        }
+        assert!(
+            max_rel < 1.0e-6,
+            "CSR attraction must match edge-scan; max rel diff = {max_rel:e}"
+        );
+
+        // Test with lin_log mode on.
+        let mut max_rel = 0.0f32;
+        for i in 0..n {
+            let old = attraction_edge_scan(&pos, &edges, &weights, i, ewi, true);
+            let new = attraction_csr(&pos, &g.offsets, &g.neighbors, i, ewi, true);
+            for k in 0..3 {
+                let denom = old[k].abs().max(1.0e-6);
+                max_rel = max_rel.max((new[k] - old[k]).abs() / denom);
+            }
+        }
+        assert!(
+            max_rel < 1.0e-6,
+            "CSR attraction (lin_log) must match edge-scan; max rel diff = {max_rel:e}"
+        );
+    }
+
+    #[test]
+    fn csr_attraction_empty_graph() {
+        // Empty graph: 0 nodes, 0 edges. The host pads offsets to len 2 and
+        // neighbors to len 1 so the shader's offsets[i+1] read is in bounds.
+        let offsets = vec![0u32; 2]; // n_nodes=0 padded → need at least 2 entries
+        let neighbors = vec![0u32; 1]; // wgpu needs at least 1 element
+        let pos = vec![[0.0f32; 4]; 1]; // padded to 1 node
+        // Should not panic; the range offsets[0]..offsets[1] = 0..0 is empty.
+        let f = attraction_csr(&pos, &offsets, &neighbors, 0, 1.0, false);
+        assert_eq!(f, [0.0; 3]);
+    }
+
+    /// Path graph: every node except endpoints has degree 2. CSR attraction on
+    /// node i should pull toward i-1 and i+1.
+    #[test]
+    fn csr_attraction_path_graph() {
+        let g = CsrGraph::path(8);
+        let n = g.n_nodes as usize;
+        // Positions on a line so forces are easy to reason about.
+        let mut pos = Vec::with_capacity(n);
+        for i in 0..n {
+            pos.push([i as f32, 0.0, 0.0, 0.0]);
+        }
+        // Edge-scan reference.
+        let (edges, weights) = csr_to_edge_pairs(&g);
+        let ewi = 1.0;
+        for i in 0..n {
+            let old = attraction_edge_scan(&pos, &edges, &weights, i, ewi, false);
+            let new = attraction_csr(&pos, &g.offsets, &g.neighbors, i, ewi, false);
+            assert!(
+                (old[0] - new[0]).abs() < 1.0e-6
+                    && (old[1] - new[1]).abs() < 1.0e-6
+                    && (old[2] - new[2]).abs() < 1.0e-6,
+                "node {i}: edge-scan={old:?} csr={new:?}"
+            );
+        }
     }
 }
