@@ -39,6 +39,7 @@ use graph_layouts::{
     GpuForceLayout, GpuForceOptions, Graph as GlGraph, Node as GlNode, NodePhysics, Species,
 };
 use std::sync::{Arc, Mutex};
+use std::cell::{Cell, RefCell};
 use wgpu::util::DeviceExt;
 
 /// State of the asynchronous `positions` -> `positions_staging` readback.
@@ -494,6 +495,19 @@ struct Buffers {
     /// during init. Refit once the first post-load readback lands so the
     /// boot framing reflects the extent actually on the GPU.
     pending_refit: bool,
+    /// Monotonic version bumped on every positions write. Readers that walk
+    /// `positions_cpu` (bounds, centroid) cache and skip when unchanged.
+    positions_version: Cell<u64>,
+    /// Cached centroid from the last `positions_version`.
+    cached_centroid: RefCell<Option<Vec3>>,
+}
+
+impl Buffers {
+    fn bump_positions_version(&self) {
+        self.positions_version
+            .set(self.positions_version.get().wrapping_add(1));
+        *self.cached_centroid.borrow_mut() = None;
+    }
 }
 
 impl GraphPipelines {
@@ -970,6 +984,8 @@ impl GraphPipelines {
             positions_dirty: true,
             cached_bounds,
             pending_refit: true,
+            positions_version: Cell::new(1),
+            cached_centroid: RefCell::new(None),
         });
 
         // Wire the region-map compute bind group to the freshly-created
@@ -1231,6 +1247,7 @@ impl GraphPipelines {
         }
         b.positions_staging.unmap();
         b.cached_bounds = compute_bounds(&b.positions_cpu);
+        b.bump_positions_version();
         if let Ok(mut g) = b.positions_readback.lock() {
             *g = PositionsReadbackState::Idle;
         }
@@ -1580,6 +1597,15 @@ impl GraphPipelines {
             .as_ref()
             .map(|b| b.positions_cpu.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Monotonic counter bumped on every positions write. Panels can compare
+    /// with a stored value to skip work when nothing changed.
+    pub fn positions_version(&self) -> u64 {
+        self.buffers
+            .as_ref()
+            .map(|b| b.positions_version.get())
+            .unwrap_or(0)
     }
 
     /// Replace per-node base RGBA. Length must equal `n_nodes * 4`.
@@ -2151,6 +2177,7 @@ impl GraphPipelines {
         // Refresh the CPU mirror so raycasts / bounds() see the seed.
         b.positions_cpu = positions.to_vec();
         b.cached_bounds = compute_bounds(&b.positions_cpu);
+        b.bump_positions_version();
 
         // Re-init the active physics layout from the CSR buffers so the GPU
         // sim resumes from the seed (positions carried via CsrInput.positions).
@@ -2285,6 +2312,7 @@ impl GraphPipelines {
         // positions instead of the pre-solve state.
         b.positions_cpu = positions;
         b.cached_bounds = compute_bounds(&b.positions_cpu);
+        b.bump_positions_version();
 
         // Tear down any active physics layout so `compute_step` doesn't
         // immediately stomp the freshly-written positions.
@@ -2329,10 +2357,14 @@ impl GraphPipelines {
     }
 
     /// Centroid of currently-loaded node positions (CPU mirror).
+    /// Cached per `positions_version`; recomputed only when positions changed.
     pub fn centroid(&self) -> Option<Vec3> {
         let b = self.buffers.as_ref()?;
         if b.positions_cpu.is_empty() {
             return None;
+        }
+        if let Some(c) = *b.cached_centroid.borrow() {
+            return Some(c);
         }
         let mut sum = Vec3::ZERO;
         let mut n = 0usize;
@@ -2340,14 +2372,17 @@ impl GraphPipelines {
             sum += Vec3::new(chunk[0], chunk[1], chunk[2]);
             n += 1;
         }
-        if n == 0 {
+        let result = if n == 0 {
             None
         } else {
             Some(sum / n as f32)
-        }
+        };
+        *b.cached_centroid.borrow_mut() = result;
+        result
     }
 
     /// Axis-aligned bounds of the loaded node positions.
+    /// Cached per `positions_version`; recomputed only when positions changed.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
         self.buffers.as_ref().and_then(|b| b.cached_bounds)
     }

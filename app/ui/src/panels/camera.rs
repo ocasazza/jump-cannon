@@ -304,7 +304,7 @@ static VIEWS: GlobalSignal<Vec<SavedView>> =
 
 /// Full camera-effects mirror for the re-stage loop — everything the
 /// panel pushes to the GPU, in one Copy struct.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct EffectsMirror {
     dof: DofParams,
     fog: FogParams,
@@ -480,10 +480,20 @@ pub(crate) fn ensure_init() {
     }
     wasm_bindgen_futures::spawn_local(async move {
         let mut last_fit_screen: Option<(f64, f64)> = None;
+        let mut last_effects: Option<EffectsMirror> = None;
+        let mut last_centroid_seen: u64 = 0;
         loop {
             let (follow, fit) = FOLLOW_FIT.with(Cell::get);
             if follow {
-                retarget_to_centroid();
+                // Only retarget when positions actually moved — centroid() is
+                // cached per positions_version, so the call is cheap either way.
+                let ver = render::inspect_host(|h| h.pipes.positions_version()).unwrap_or(0);
+                if ver != last_centroid_seen {
+                    retarget_to_centroid();
+                    last_centroid_seen = ver;
+                }
+            } else {
+                last_centroid_seen = 0;
             }
             if fit {
                 // Auto-refit ONLY on actual window resize — the egui app
@@ -512,9 +522,13 @@ pub(crate) fn ensure_init() {
             } else {
                 last_fit_screen = None;
             }
-            // Re-stage the full camera-effects mirror every tick —
-            // idempotent, and survives host rebuilds.
-            push_effects(&EFFECTS.with(|c| *c.borrow()));
+            // Re-stage effects only when the mirror changed — avoids
+            // invalidating the canvas every tick with no camera motion.
+            let effects = EFFECTS.with(|c| *c.borrow());
+            if last_effects != Some(effects) {
+                push_effects(&effects);
+                last_effects = Some(effects);
+            }
             gloo_timers::future::TimeoutFuture::new(33).await;
         }
     });

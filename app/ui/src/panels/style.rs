@@ -1449,10 +1449,16 @@ pub(crate) fn ensure_init() {
     // skipped (stale mirror) — emphasis/dim return on the next selection or
     // search change via main.rs's effects.
     wasm_bindgen_futures::spawn_local(async move {
+        let mut last_style: Option<StyleState> = None;
         loop {
             let style = STYLE_MIRROR.with(Cell::get);
-            ensure_metrics(&style);
-            apply_now();
+            // Only call apply (which invalidates via with_host) when the
+            // style config actually changed. Metrics may arrive separately.
+            if last_style != Some(style) {
+                ensure_metrics(&style);
+                apply_now();
+                last_style = Some(style);
+            }
             gloo_timers::future::TimeoutFuture::new(1000).await;
         }
     });
