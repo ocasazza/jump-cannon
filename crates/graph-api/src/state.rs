@@ -13,11 +13,13 @@
 //! its `Arc`.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 use data_loader::{HostedImporter, ImportError, ImporterSchema, LoadResult, SearchDocument};
 use vault_data::VaultGraph;
 
@@ -46,6 +48,20 @@ impl SnapshotSource {
     }
 }
 
+/// Negotiated response content encoding for cached `/graph/*` endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContentEncoding {
+    Identity,
+    Gzip,
+    Zstd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CacheEncoding {
+    Gzip,
+    Zstd,
+}
+
 /// Everything derived from the on-disk vault. Built by
 /// [`GraphSnapshot::build`] and swapped in atomically by the watcher
 /// after each reload.
@@ -63,33 +79,112 @@ pub struct GraphSnapshot {
     /// Full-text index built from validated importer documents before the
     /// snapshot becomes visible.
     pub search_index: SearchIndex,
-    /// id (relative path, vault-links convention) -> dense index used for
-    /// the binary buffer routes.
-    pub id_to_idx: HashMap<String, u32>,
-    /// Dense-index ordered list of node ids (parallel to id_to_idx).
-    pub idx_to_id: Vec<String>,
     /// Edge kind palette served at `/graph/edge-kinds`: index `k - 1` of the
     /// `k` stored per edge in the `edge_kinds` binary buffer (`0` = untyped).
     /// Declared edge types first, then any undeclared kinds the graph
     /// carries, sorted (see [`crate::binary::edge_kinds`]).
     pub edge_kind_palette: Vec<String>,
     /// Precomputed bulk-numeric binary buffers. Built once per snapshot;
-    /// per-request handlers do an `Arc` clone instead of re-walking
-    /// `graph.nodes` and re-allocating. Keys: "positions", "edges",
-    /// "edge_kinds" (u16 per edge, parallel to "edges"), "degree",
-    /// "pagerank", "kcore", "community", "wcc", "indegree", "outdegree",
-    /// "betweenness", "meta_summary", "community_levels" (single f32 =
-    /// dendrogram depth L), and "community_l{k}" for each k in 0..L (per-node
-    /// ids; l0 coarsest = "community", higher k finer).
-    pub binary_cache: HashMap<String, Arc<[u8]>>,
+    /// per-request handlers clone `Bytes` (O(1) refcount bump, zero copy).
+    pub binary_cache: HashMap<String, Bytes>,
+    ids_json: OnceLock<Bytes>,
+    ids_bin: OnceLock<Bytes>,
+    csr_bin: OnceLock<Bytes>,
+    compressed_cache: RwLock<HashMap<(String, CacheEncoding), Bytes>>,
 }
 
 impl GraphSnapshot {
+    /// Dense node index matching `VaultGraph.nodes` insertion order (O(1)).
+    #[inline]
+    pub fn id_to_idx(&self, id: &str) -> Option<u32> {
+        self.graph.nodes.get_index_of(id).map(|i| i as u32)
+    }
+
+    /// Node id at dense index `idx` (O(1)).
+    #[inline]
+    pub fn idx_to_id(&self, idx: usize) -> Option<&str> {
+        self.graph.nodes.get_index(idx).map(|(id, _)| id.as_str())
+    }
+
+    /// Dense-index ordered iterator over node ids without duplicating Strings.
+    #[inline]
+    pub fn node_ids(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.graph.nodes.keys().map(String::as_str)
+    }
+
+    /// Cached JSON array of dense-ordered node ids for `/graph/ids`.
+    pub fn ids_json(&self) -> Bytes {
+        self.ids_json
+            .get_or_init(|| {
+                let ids: Vec<&str> = self.node_ids().collect();
+                Bytes::from(serde_json::to_vec(&ids).expect("serialize node ids"))
+            })
+            .clone()
+    }
+
+    /// Cached length-prefixed UTF-8 node ids for `/graph/ids.bin`.
+    pub fn ids_bin(&self) -> Bytes {
+        self.ids_bin
+            .get_or_init(|| Bytes::from(crate::binary::ids_bin_buffer(&self.graph)))
+            .clone()
+    }
+
+    /// Cached symmetrized CSR adjacency buffer for `/graph/csr.bin` and compute worker pushes.
+    pub fn csr_bin(&self) -> Bytes {
+        self.csr_bin
+            .get_or_init(|| {
+                let edges = self
+                    .binary_cache
+                    .get("edges")
+                    .map(Bytes::as_ref)
+                    .unwrap_or(&[]);
+                Bytes::from(crate::binary::csr_bin_buffer(
+                    self.graph.nodes.len() as u32,
+                    edges,
+                ))
+            })
+            .clone()
+    }
+
+    /// Return `raw` or a lazily cached compressed variant for `encoding`.
+    pub fn encoded_buffer(&self, key: &str, raw: &Bytes, encoding: ContentEncoding) -> Bytes {
+        let cache_enc = match encoding {
+            ContentEncoding::Identity => return raw.clone(),
+            ContentEncoding::Gzip => CacheEncoding::Gzip,
+            ContentEncoding::Zstd => CacheEncoding::Zstd,
+        };
+        if raw.is_empty() {
+            return raw.clone();
+        }
+        let cache_key = (key.to_owned(), cache_enc);
+        if let Ok(guard) = self.compressed_cache.read() {
+            if let Some(buf) = guard.get(&cache_key) {
+                return buf.clone();
+            }
+        }
+        let compressed = match cache_enc {
+            CacheEncoding::Gzip => {
+                let mut enc = flate2::write::GzEncoder::new(
+                    Vec::with_capacity(raw.len() / 3),
+                    flate2::Compression::fast(),
+                );
+                enc.write_all(raw).expect("gzip encode to Vec");
+                Bytes::from(enc.finish().expect("gzip finish"))
+            }
+            CacheEncoding::Zstd => {
+                Bytes::from(zstd::bulk::compress(raw, 3).expect("zstd compress"))
+            }
+        };
+        if let Ok(mut guard) = self.compressed_cache.write() {
+            guard.entry(cache_key).or_insert_with(|| compressed.clone());
+        }
+        compressed
+    }
+
     /// Build a fresh snapshot from a loaded `VaultGraph`. Recomputes all
-    /// derived caches (id_to_idx, idx_to_id, binary buffers) and reports
-    /// granular progress through `progress`.
+    /// derived caches and reports granular progress through `progress`.
     pub fn build(
-        graph: VaultGraph,
+        mut graph: VaultGraph,
         source: SnapshotSource,
         schema: ImporterSchema,
         search_documents: Vec<SearchDocument>,
@@ -117,19 +212,40 @@ impl GraphSnapshot {
             })?;
         progress.finish(st_idx);
 
+        // --- Meta summary (before dropping search_documents) ---
+        let st_meta = progress.stage("Building facet summary");
+        let meta_summary = Bytes::from(crate::server::build_meta_summary_bytes(
+            &graph,
+            &schema,
+            &search_documents,
+        )?);
+        progress.finish(st_meta);
+
+        // Free search_documents before allocating bulk numeric buffers.
+        drop(search_documents);
+
+        // Strip large text fields now stored in Tantivy from node frontmatter.
+        let offloaded_keys: Vec<String> = search_index
+            .offloaded_field_keys()
+            .map(str::to_owned)
+            .collect();
+        if !offloaded_keys.is_empty() {
+            for node in graph.nodes.values_mut() {
+                let mut removed = false;
+                for key in &offloaded_keys {
+                    if node.meta.frontmatter.remove(key).is_some() {
+                        removed = true;
+                    }
+                }
+                if removed {
+                    node.meta.frontmatter.shrink_to_fit();
+                }
+            }
+        }
+
         static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
         let revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         assert_ne!(revision, 0, "graph revision counter exhausted");
-
-        // --- ID maps ---
-        let st_id = progress.stage("Building node ID maps");
-        let mut id_to_idx = HashMap::with_capacity(nodes);
-        let mut idx_to_id = Vec::with_capacity(nodes);
-        for (i, (id, _)) in graph.nodes.iter().enumerate() {
-            id_to_idx.insert(id.clone(), i as u32);
-            idx_to_id.push(id.clone());
-        }
-        progress.finish(st_id);
 
         // --- Binary caches: positions + edges + metrics ---
         let metric_names = &[
@@ -139,11 +255,12 @@ impl GraphSnapshot {
         // community_levels + up to N community_l{k} levels
         let total_metrics = metric_names.len() + 1 + graph.community_levels.len();
         let st_metrics = progress.stage("Computing graph metrics");
-        let mut binary_cache: HashMap<String, Arc<[u8]>> = HashMap::new();
+        let mut binary_cache: HashMap<String, Bytes> = HashMap::new();
+        binary_cache.insert("meta_summary".into(), meta_summary);
 
         #[allow(clippy::identity_op)]
         let mut metric_idx = 0;
-        let mut done = |progress: &dyn data_loader::ImportProgress, st: u64, idx: &mut usize, label: &str| {
+        let done = |progress: &dyn data_loader::ImportProgress, st: u64, idx: &mut usize, label: &str| {
             *idx += 1;
             let frac = *idx as f32 / total_metrics as f32;
             progress.advance(st, Some(frac), label);
@@ -152,48 +269,44 @@ impl GraphSnapshot {
         // Layout buffers (fast)
         binary_cache.insert(
             "positions".into(),
-            Arc::from(crate::binary::positions_buffer(&graph)),
+            Bytes::from(crate::binary::positions_buffer(&graph)),
         );
         binary_cache.insert(
             "edges".into(),
-            Arc::from(crate::binary::edges_buffer(&graph, &id_to_idx)),
+            Bytes::from(crate::binary::edges_buffer(&graph)),
         );
-        let edge_kinds = crate::binary::edge_kinds(&graph, &id_to_idx, &schema.edge_types);
-        binary_cache.insert("edge_kinds".into(), Arc::from(edge_kinds.indices));
+        let edge_kinds = crate::binary::edge_kinds(&graph, &schema.edge_types);
+        binary_cache.insert("edge_kinds".into(), Bytes::from(edge_kinds.indices));
         done(progress, st_metrics, &mut metric_idx, "positions + edges");
 
         // Graph metrics
         for name in metric_names {
             if let Some(buf) = crate::binary::metric_buffer(&graph, name) {
-                binary_cache.insert(name.to_string(), Arc::from(buf));
+                binary_cache.insert(name.to_string(), Bytes::from(buf));
             }
             done(progress, st_metrics, &mut metric_idx, name);
         }
         // Louvain dendrogram levels
         if let Some(buf) = crate::binary::metric_buffer(&graph, "community_levels") {
-            binary_cache.insert("community_levels".to_string(), Arc::from(buf));
+            binary_cache.insert("community_levels".to_string(), Bytes::from(buf));
         }
         done(progress, st_metrics, &mut metric_idx, "community_levels");
         for k in 0..graph.community_levels.len() {
             let name = format!("community_l{k}");
             if let Some(buf) = crate::binary::metric_buffer(&graph, &name) {
-                binary_cache.insert(name.clone(), Arc::from(buf));
+                let bytes = if k == 0 {
+                    match binary_cache.get("community") {
+                        Some(comm) if comm.as_ref() == buf.as_slice() => comm.clone(),
+                        _ => Bytes::from(buf),
+                    }
+                } else {
+                    Bytes::from(buf)
+                };
+                binary_cache.insert(name.clone(), bytes);
                 done(progress, st_metrics, &mut metric_idx, &name);
             }
         }
         progress.finish(st_metrics);
-
-        // --- Meta summary ---
-        let st_meta = progress.stage("Building facet summary");
-        binary_cache.insert(
-            "meta_summary".into(),
-            Arc::from(crate::server::build_meta_summary_bytes(
-                &graph,
-                &schema,
-                &search_documents,
-            )?),
-        );
-        progress.finish(st_meta);
 
         Ok(Self {
             revision,
@@ -201,10 +314,12 @@ impl GraphSnapshot {
             source,
             schema,
             search_index,
-            id_to_idx,
-            idx_to_id,
             edge_kind_palette: edge_kinds.palette,
             binary_cache,
+            ids_json: OnceLock::new(),
+            ids_bin: OnceLock::new(),
+            csr_bin: OnceLock::new(),
+            compressed_cache: RwLock::new(HashMap::new()),
         })
     }
 }
@@ -366,6 +481,130 @@ mod tests {
         assert_ne!(first.revision, 0);
         assert_ne!(second.revision, 0);
         assert_ne!(first.revision, second.revision);
+    }
+
+    #[test]
+    fn binary_cache_uses_zero_copy_bytes_and_shares_community_l0() {
+        use vault_data::{VaultEdge, VaultNode};
+
+        let mut graph = VaultGraph::new();
+        for (i, c) in [0usize, 0, 1, 1].into_iter().enumerate() {
+            let mut node = VaultNode {
+                id: format!("generate:test:n{i}"),
+                meta: vault_data::NodeMeta::new("test", format!("Node {i}")),
+                ..Default::default()
+            };
+            node.metrics.community = c;
+            graph.add_node(node);
+        }
+        graph.add_edge(VaultEdge::new("generate:test:n0", "generate:test:n1"));
+        graph.add_edge(VaultEdge::new("generate:test:n2", "generate:test:n3"));
+        graph.community_levels = vec![vec![0, 0, 1, 1], vec![0, 1, 2, 3]];
+
+        let docs: Vec<SearchDocument> = graph
+            .nodes
+            .values()
+            .map(|n| {
+                SearchDocument::new(&n.id)
+                    .with("id", n.id.clone())
+                    .with("title", n.meta.title.clone())
+                    .with("tags", serde_json::json!([]))
+            })
+            .collect();
+        let snap = GraphSnapshot::build(
+            graph,
+            SnapshotSource::new("test", "Test", "1"),
+            test_schema(),
+            docs,
+            &data_loader::NoProgress,
+        )
+        .unwrap();
+
+        let comm = snap.binary_cache.get("community").expect("community");
+        let l0 = snap.binary_cache.get("community_l0").expect("community_l0");
+        assert_eq!(comm.as_ptr(), l0.as_ptr(), "community_l0 must share Bytes with community");
+        assert_eq!(comm.clone().as_ptr(), comm.as_ptr(), "Bytes::clone is zero-copy");
+
+        assert_eq!(
+            snap.ids_json().as_ptr(),
+            snap.ids_json().as_ptr(),
+            "ids_json must be cached per snapshot"
+        );
+        assert_eq!(
+            snap.csr_bin().as_ptr(),
+            snap.csr_bin().as_ptr(),
+            "csr_bin must be cached per snapshot"
+        );
+    }
+
+    #[test]
+    fn body_text_is_stripped_from_frontmatter_and_recoverable_from_search_index() {
+        use data_loader::{DiscoveryField, DiscoveryFieldType, EdgeTypeSchema, TagHierarchySchema};
+        use vault_data::VaultNode;
+
+        let schema = ImporterSchema::new(
+            "httpjson",
+            vec![
+                DiscoveryField::new("id", DiscoveryFieldType::Keyword, true).searchable(2),
+                DiscoveryField::new("title", DiscoveryFieldType::Text, true).searchable(3),
+                DiscoveryField::new("tags", DiscoveryFieldType::KeywordList, true)
+                    .searchable(2)
+                    .facetable(),
+                DiscoveryField::new("body", DiscoveryFieldType::Text, false)
+                    .searchable(4)
+                    .snippet(),
+            ],
+            vec![EdgeTypeSchema::directed("relationship", "test")],
+            TagHierarchySchema::slash(),
+        );
+
+        let body_text = "Detailed memory body about distributed consensus and Raft elections.";
+        let node_id = "httpjson:test:mem-1";
+        let mut graph = VaultGraph::new();
+        let mut meta = vault_data::NodeMeta::new("test", "Raft note");
+        meta.frontmatter
+            .insert("body".into(), serde_json::json!(body_text));
+        meta.frontmatter
+            .insert("state".into(), serde_json::json!("valid"));
+        graph.add_node(VaultNode {
+            id: node_id.into(),
+            meta,
+            ..Default::default()
+        });
+
+        let docs = vec![SearchDocument::new(node_id)
+            .with("id", node_id)
+            .with("title", "Raft note")
+            .with("tags", serde_json::json!([]))
+            .with("body", body_text)];
+
+        let snap = GraphSnapshot::build(
+            graph,
+            SnapshotSource::new("test", "Test", "1"),
+            schema,
+            docs,
+            &data_loader::NoProgress,
+        )
+        .unwrap();
+
+        let node = snap.graph.nodes.get(node_id).expect("node present");
+        assert!(
+            !node.meta.frontmatter.contains_key("body"),
+            "body text must be stripped from in-memory frontmatter"
+        );
+        assert_eq!(
+            node.meta.frontmatter.get("state"),
+            Some(&serde_json::json!("valid")),
+            "non-text frontmatter fields must be preserved"
+        );
+
+        let restored = snap.search_index.stored_offloaded_fields(node_id);
+        assert_eq!(restored.get("body").map(String::as_str), Some(body_text));
+
+        let hits = snap.search_index.search("consensus", 5, true).unwrap();
+        assert_eq!(hits.total, 1);
+        assert_eq!(hits.hits[0].id, node_id);
+        assert!(hits.hits[0].snippet.contains("<b>consensus</b>"));
     }
 
     fn test_schema() -> ImporterSchema {

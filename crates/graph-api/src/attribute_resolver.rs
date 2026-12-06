@@ -32,8 +32,7 @@ pub fn resolve(
 
     let mut class_encoder = CategoricalEncoder::new();
 
-    for id in &snapshot.idx_to_id {
-        let node = &snapshot.graph.nodes[id];
+    for node in snapshot.graph.nodes.values() {
 
         // Class
         let class_val = match &lens.class {
@@ -136,9 +135,9 @@ pub fn resolve(
 
     let mut adj_lens = vec![Vec::new(); n];
     for (i, edge) in snapshot.graph.edges.iter().enumerate() {
-        let (Some(&src), Some(&tgt)) = (
-            snapshot.id_to_idx.get(&edge.source),
-            snapshot.id_to_idx.get(&edge.target),
+        let (Some(src), Some(tgt)) = (
+            snapshot.id_to_idx(&edge.source),
+            snapshot.id_to_idx(&edge.target),
         ) else {
             continue;
         };

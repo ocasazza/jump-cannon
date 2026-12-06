@@ -10,13 +10,14 @@ use anyhow::{Context, Result};
 use data_loader::{DiscoveryField, DiscoveryFieldType, ImporterSchema, SearchDocument};
 use tantivy::{
     collector::{Count, TopDocs},
+    directory::MmapDirectory,
     doc,
     query::{Query, QueryParser, TermQuery},
     schema::{
         Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value as TantivyValue,
         STORED, STRING,
     },
-    Index, IndexReader, ReloadPolicy, SnippetGenerator, TantivyDocument, Term,
+    Index, IndexReader, IndexSettings, ReloadPolicy, SnippetGenerator, TantivyDocument, Term,
 };
 
 const WRITER_MEMORY_BYTES: usize = 50_000_000;
@@ -41,12 +42,18 @@ struct IndexedField {
 }
 
 /// Immutable Tantivy index associated with one `GraphSnapshot`.
+/// Backed by an OS-pageable `MmapDirectory` in a private temp dir so cold
+/// segments do not stay pinned in heap; falls back to RAM if tempdir fails.
 pub struct SearchIndex {
-    // Keep the in-memory directory and tokenizer registry alive with the reader.
-    _index: Index,
+    // Field drop order matters: close reader and index before removing temp dir.
     reader: IndexReader,
+    _index: Index,
+    _temp_dir: Option<tempfile::TempDir>,
     node_id: Field,
     fields: Vec<IndexedField>,
+    /// Non-title `Text` fields stored in Tantivy and stripped from
+    /// `VaultNode.meta.frontmatter` to avoid duplicating large bodies in RAM.
+    offloaded_fields: Vec<(String, Field)>,
 }
 
 impl SearchIndex {
@@ -58,29 +65,47 @@ impl SearchIndex {
         let text_indexing = TextFieldIndexing::default()
             .set_tokenizer("en_stem")
             .set_index_option(IndexRecordOption::WithFreqsAndPositions);
-        let text_options = TextOptions::default()
-            .set_indexing_options(text_indexing)
-            .set_stored();
+        let text_indexed = TextOptions::default().set_indexing_options(text_indexing);
+        let text_stored = text_indexed.clone().set_stored();
 
         let mut fields = Vec::new();
+        let mut offloaded_fields = Vec::new();
         for descriptor in schema.searchable_fields() {
+            let offload =
+                descriptor.field_type == DiscoveryFieldType::Text && descriptor.key != "title";
             let options = match descriptor.field_type {
-                DiscoveryFieldType::Text => text_options.clone(),
+                DiscoveryFieldType::Text => {
+                    if descriptor.snippet || offload {
+                        text_stored.clone()
+                    } else {
+                        text_indexed.clone()
+                    }
+                }
                 DiscoveryFieldType::Keyword
                 | DiscoveryFieldType::KeywordList
                 | DiscoveryFieldType::Number
                 | DiscoveryFieldType::Boolean
                 | DiscoveryFieldType::Date
-                | DiscoveryFieldType::Url => STRING | STORED,
+                | DiscoveryFieldType::Url => {
+                    if descriptor.snippet {
+                        STRING | STORED
+                    } else {
+                        STRING
+                    }
+                }
             };
             let field = builder.add_text_field(&descriptor.key, options);
+            if offload {
+                offloaded_fields.push((descriptor.key.clone(), field));
+            }
             fields.push(IndexedField {
                 field,
                 descriptor: descriptor.clone(),
             });
         }
 
-        let index = Index::create_in_ram(builder.build());
+        let tantivy_schema = builder.build();
+        let (index, temp_dir) = open_mmap_or_ram_index(tantivy_schema);
         let mut writer = index
             .writer(WRITER_MEMORY_BYTES)
             .context("create importer search index writer")?;
@@ -109,6 +134,7 @@ impl SearchIndex {
                 .context("add importer search document")?;
         }
         writer.commit().context("commit importer search index")?;
+        drop(writer);
 
         let reader: IndexReader = index
             .reader_builder()
@@ -118,11 +144,47 @@ impl SearchIndex {
         reader.reload().context("load importer search reader")?;
 
         Ok(Self {
-            _index: index,
             reader,
+            _index: index,
+            _temp_dir: temp_dir,
             node_id,
             fields,
+            offloaded_fields,
         })
+    }
+
+    /// Keys of text fields stored in this index that may be stripped from
+    /// `VaultNode.meta.frontmatter` and fetched on demand in `/node/*id`.
+    pub fn offloaded_field_keys(&self) -> impl Iterator<Item = &str> {
+        self.offloaded_fields.iter().map(|(key, _)| key.as_str())
+    }
+
+    /// Retrieve stored offloaded text fields for a single node id on demand.
+    pub fn stored_offloaded_fields(&self, node_id: &str) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        if self.offloaded_fields.is_empty() {
+            return out;
+        }
+        let searcher = self.reader.searcher();
+        let query = TermQuery::new(
+            Term::from_field_text(self.node_id, node_id),
+            IndexRecordOption::Basic,
+        );
+        let Ok(top) = searcher.search(&query, &TopDocs::with_limit(1)) else {
+            return out;
+        };
+        let Some((_, address)) = top.into_iter().next() else {
+            return out;
+        };
+        let Ok(doc) = searcher.doc::<TantivyDocument>(address) else {
+            return out;
+        };
+        for (key, field) in &self.offloaded_fields {
+            if let Some(val) = doc.get_first(*field).and_then(|v| v.as_str()) {
+                out.insert(key.clone(), val.to_owned());
+            }
+        }
+        out
     }
 
     pub fn search(&self, query: &str, limit: usize, snippets: bool) -> Result<SearchResults> {
@@ -273,6 +335,29 @@ impl SearchIndex {
             return None;
         }
         Some(Box::new(BooleanQuery::new(clauses)))
+    }
+}
+
+fn open_mmap_or_ram_index(schema: Schema) -> (Index, Option<tempfile::TempDir>) {
+    let dir = match tempfile::Builder::new()
+        .prefix("jump-cannon-search-")
+        .tempdir()
+    {
+        Ok(dir) => dir,
+        Err(err) => {
+            tracing::warn!(error = %err, "search tempdir unavailable; using RAM index");
+            return (Index::create_in_ram(schema), None);
+        }
+    };
+    let mmap_result = MmapDirectory::open(dir.path())
+        .map_err(tantivy::TantivyError::from)
+        .and_then(|mmap| Index::create(mmap, schema.clone(), IndexSettings::default()));
+    match mmap_result {
+        Ok(index) => (index, Some(dir)),
+        Err(err) => {
+            tracing::warn!(error = %err, "mmap Tantivy index failed; using RAM index");
+            (Index::create_in_ram(schema), None)
+        }
     }
 }
 

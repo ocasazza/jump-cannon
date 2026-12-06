@@ -20,13 +20,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::source_host::{DefaultSource, SourceHost, SourceSelection};
-use crate::{attribute_resolver, proto, state::AppState};
+use crate::{
+    attribute_resolver, proto,
+    state::{AppState, ContentEncoding, GraphSnapshot},
+};
 use data_loader::{Capability, Effect, HostedImporter, Importer, Transport};
 use graph_layouts::geometric::LensConfig;
 use vault_data::color::PALETTE;
 
 mod assets;
 
+const JSON_CT: &str = "application/json";
 const PROTOBUF_CT: &str = "application/x-protobuf";
 const OCTET_CT: &str = "application/octet-stream";
 const GRAPH_REVISION_HEADER: &str = "x-graph-revision";
@@ -85,6 +89,7 @@ fn api_routes() -> Router<SourceHost> {
         )
         .route("/graph/init", get(graph_init))
         .route("/graph/ids", get(graph_ids))
+        .route("/graph/ids.bin", get(graph_ids_bin))
         .route("/graph/positions", get(graph_positions))
         .route("/graph/edges", get(graph_edges))
         .route("/graph/edge-kinds", get(graph_edge_kinds))
@@ -1172,7 +1177,7 @@ async fn compute_initial_placement_put(
         );
     }
 
-    let csr = build_csr_bin(&snap);
+    let csr = snap.csr_bin().to_vec();
     let worker_n = match s
         .inner
         .compute_broker
@@ -1694,13 +1699,16 @@ async fn config_get(selection: SourceSelection, Path(name): Path<String>) -> imp
 /// `/graph/edges`, and `/graph/metrics/*` binary buffers. Lets the renderer
 /// hand server-side string ids (vault paths) directly to Cosmograph and back
 /// to `/node/:id` without a translation step.
-async fn graph_ids(selection: SourceSelection) -> impl IntoResponse {
-    use axum::Json;
+async fn graph_ids(selection: SourceSelection, req_headers: HeaderMap) -> impl IntoResponse {
     let s = selection.0;
     let snap = s.snapshot();
-    let mut headers = HeaderMap::new();
-    insert_graph_revision(&mut headers, snap.revision);
-    (headers, Json(snap.idx_to_id.clone()))
+    cached_graph_response(&req_headers, &snap, "ids_json", JSON_CT, snap.ids_json())
+}
+
+async fn graph_ids_bin(selection: SourceSelection, req_headers: HeaderMap) -> impl IntoResponse {
+    let s = selection.0;
+    let snap = s.snapshot();
+    cached_graph_response(&req_headers, &snap, "ids_bin", OCTET_CT, snap.ids_bin())
 }
 
 async fn graph_init(selection: SourceSelection) -> impl IntoResponse {
@@ -1813,8 +1821,23 @@ async fn node_meta(selection: SourceSelection, Path(id): Path<String>) -> impl I
         &content_scope,
     );
     if let Some(node) = snap.graph.nodes.get(&id) {
+        let offloaded = snap.search_index.stored_offloaded_fields(&id);
+        let frontmatter: std::borrow::Cow<
+            '_,
+            std::collections::HashMap<String, serde_json::Value>,
+        > = if offloaded.is_empty() {
+            std::borrow::Cow::Borrowed(&node.meta.frontmatter)
+        } else {
+            let mut merged = node.meta.frontmatter.clone();
+            for (key, value) in offloaded {
+                merged
+                    .entry(key)
+                    .or_insert(serde_json::Value::String(value));
+            }
+            std::borrow::Cow::Owned(merged)
+        };
         let frontmatter_json =
-            serde_json::to_string(&node.meta.frontmatter).unwrap_or_else(|_| "{}".into());
+            serde_json::to_string(frontmatter.as_ref()).unwrap_or_else(|_| "{}".into());
         // Read the full markdown body from disk. We don't pre-load
         // every body into the in-memory graph (a 10k-node vault is
         // ~50MB of text), so this is a lazy per-request file read.
@@ -1842,7 +1865,7 @@ async fn node_meta(selection: SourceSelection, Path(id): Path<String>) -> impl I
             &node.meta.tags,
             &node.meta.path,
             node.meta.doctype.as_deref(),
-            &node.meta.frontmatter,
+            frontmatter.as_ref(),
         );
         let msg = proto::NodeMeta {
             id: id.clone(),
@@ -2119,7 +2142,7 @@ async fn search_matches(
 
     let mut indices = Vec::with_capacity(results.hits.len());
     for hit in results.hits {
-        let Some(&index) = snap.id_to_idx.get(&hit.id) else {
+        let Some(index) = snap.id_to_idx(&hit.id) else {
             tracing::error!(node_id = %hit.id, "search result is absent from its graph snapshot");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2166,14 +2189,17 @@ fn proto_response<M: ProstMessage>(msg: &M) -> impl IntoResponse {
 
 // --- Binary endpoints (raw little-endian buffers for hot-path bulk data) ---
 
-async fn graph_positions(selection: SourceSelection) -> impl IntoResponse {
+async fn graph_positions(
+    selection: SourceSelection,
+    req_headers: HeaderMap,
+) -> impl IntoResponse {
     let s = selection.0;
-    cached_binary_response(&s, "positions").into_response()
+    cached_binary_response(&req_headers, &s, "positions")
 }
 
-async fn graph_edges(selection: SourceSelection) -> impl IntoResponse {
+async fn graph_edges(selection: SourceSelection, req_headers: HeaderMap) -> impl IntoResponse {
     let s = selection.0;
-    cached_binary_response(&s, "edges").into_response()
+    cached_binary_response(&req_headers, &s, "edges")
 }
 
 /// Edge kind palette for the snapshot: `{"graph_revision", "kinds": [...]}`.
@@ -2196,72 +2222,28 @@ async fn graph_edge_kinds(selection: SourceSelection) -> impl IntoResponse {
     )
 }
 
-async fn graph_edge_kinds_bin(selection: SourceSelection) -> impl IntoResponse {
+async fn graph_edge_kinds_bin(
+    selection: SourceSelection,
+    req_headers: HeaderMap,
+) -> impl IntoResponse {
     let s = selection.0;
-    cached_binary_response(&s, "edge_kinds").into_response()
+    cached_binary_response(&req_headers, &s, "edge_kinds")
 }
 
 /// Symmetrized CSR adjacency export consumed by `graph-compute`. Format is
 /// little-endian:
-///
-/// ```text
-/// [u32 n_nodes][u32 n_edges][u32 × (n_nodes+1) offsets][u32 × n_edges neighbors]
-/// ```
-///
-/// This is the on-disk format `graph_compute::sim::CsrGraph::load_bin` parses.
-/// Built fresh per request for now; if hot, fold into `binary_cache` like
-/// `/graph/edges`. Returns 503 if the in-memory graph hasn't loaded yet
-/// (mirrors `/graph/layout/stream`'s 503 pattern).
-async fn graph_csr_bin(selection: SourceSelection) -> axum::response::Response {
+/// `[u32 n_nodes][u32 n_edges][u32 × (n_nodes+1) offsets][u32 × n_edges neighbors]`.
+/// Cached per `GraphSnapshot`; returns 503 if the in-memory graph is empty.
+async fn graph_csr_bin(
+    selection: SourceSelection,
+    req_headers: HeaderMap,
+) -> axum::response::Response {
     let s = selection.0;
     let snap = s.snapshot();
     if snap.graph.nodes.is_empty() {
         return (StatusCode::SERVICE_UNAVAILABLE, "graph not loaded").into_response();
     }
-    let bytes = build_csr_bin(&snap);
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(OCTET_CT));
-    insert_graph_revision(&mut headers, snap.revision);
-    (StatusCode::OK, headers, bytes).into_response()
-}
-
-/// Build the CSR byte buffer for `/graph/csr.bin`. Symmetrizes the edge list
-/// (force-sim neighbor lookup is undirected) using the same dense indexing
-/// `id_to_idx` already provides for the other binary endpoints.
-fn build_csr_bin(snap: &crate::state::GraphSnapshot) -> Vec<u8> {
-    let n_nodes = snap.graph.nodes.len() as u32;
-    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n_nodes as usize];
-    for edge in &snap.graph.edges {
-        let (Some(&src), Some(&tgt)) = (
-            snap.id_to_idx.get(&edge.source),
-            snap.id_to_idx.get(&edge.target),
-        ) else {
-            continue;
-        };
-        if src == tgt {
-            continue;
-        }
-        adj[src as usize].push(tgt);
-        adj[tgt as usize].push(src);
-    }
-    let mut offsets: Vec<u32> = Vec::with_capacity(n_nodes as usize + 1);
-    let mut neighbors: Vec<u32> = Vec::new();
-    for bucket in &adj {
-        offsets.push(neighbors.len() as u32);
-        neighbors.extend_from_slice(bucket);
-    }
-    offsets.push(neighbors.len() as u32);
-    let n_edges = neighbors.len() as u32;
-    let mut out = Vec::with_capacity(8 + 4 * offsets.len() + 4 * neighbors.len());
-    out.extend_from_slice(&n_nodes.to_le_bytes());
-    out.extend_from_slice(&n_edges.to_le_bytes());
-    for v in &offsets {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in &neighbors {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
+    cached_graph_response(&req_headers, &snap, "csr_bin", OCTET_CT, snap.csr_bin())
 }
 
 /// Push the active vault snapshot to the compute worker: binary CSR +
@@ -2286,7 +2268,7 @@ pub async fn push_graph_to_worker(state: &AppState) {
     if n == 0 {
         return;
     }
-    let csr = build_csr_bin(&snap);
+    let csr = snap.csr_bin().to_vec();
     // No position seed: the worker ring-seeds as a placeholder and every
     // engine re-seeds itself on Subscribe per its own seed_mode — which the
     // Layout panel's dynamic seed config selects through the stream params.
@@ -2304,15 +2286,21 @@ pub async fn push_graph_to_worker(state: &AppState) {
     }
 }
 
-async fn graph_metric(selection: SourceSelection, Path(name): Path<String>) -> impl IntoResponse {
+async fn graph_metric(
+    selection: SourceSelection,
+    req_headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
     let s = selection.0;
-    cached_binary_response(&s, &name).into_response()
+    cached_binary_response(&req_headers, &s, &name)
 }
 
 /// Returns a per-field inverted index for exactly the fields the active
-/// importer declares facetable. Built with the rest of the snapshot and cached
-/// as `Arc<[u8]>` under the reserved key `meta_summary`.
-async fn graph_meta_summary(selection: SourceSelection) -> impl IntoResponse {
+/// importer declares facetable, served zero-copy from `binary_cache["meta_summary"]`.
+async fn graph_meta_summary(
+    selection: SourceSelection,
+    req_headers: HeaderMap,
+) -> impl IntoResponse {
     let s = selection.0;
     let snap = s.snapshot();
     let Some(buf) = snap.binary_cache.get("meta_summary").cloned() else {
@@ -2322,10 +2310,7 @@ async fn graph_meta_summary(selection: SourceSelection) -> impl IntoResponse {
         )
             .into_response();
     };
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(PROTOBUF_CT));
-    insert_graph_revision(&mut headers, snap.revision);
-    (StatusCode::OK, headers, buf.to_vec()).into_response()
+    cached_graph_response(&req_headers, &snap, "meta_summary", PROTOBUF_CT, buf)
 }
 
 /// Walk the graph once and build a [`proto::MetaSummary`]. The frontend
@@ -2444,17 +2429,12 @@ pub fn build_meta_summary_bytes(
         }
     }
 
-    let mut fields: Vec<String> = idx.keys().cloned().collect();
-    fields.sort();
-    let field_to_idx: std::collections::HashMap<&String, u32> = fields
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n, i as u32))
-        .collect();
-    let mut buckets: Vec<proto::FieldBucket> = Vec::new();
-    for (field, vmap) in &idx {
-        let fi = *field_to_idx.get(field).unwrap();
-        for (value, mut node_idx) in vmap.iter().map(|(k, v)| (k.clone(), v.clone())) {
+    let mut fields: Vec<String> = Vec::with_capacity(idx.len());
+    let mut buckets: Vec<proto::FieldBucket> = Vec::with_capacity(bucket_count);
+    for (fi, (field, vmap)) in idx.into_iter().enumerate() {
+        fields.push(field);
+        let fi = fi as u32;
+        for (value, mut node_idx) in vmap {
             node_idx.sort_unstable();
             node_idx.dedup();
             buckets.push(proto::FieldBucket {
@@ -2593,21 +2573,114 @@ fn encode_layout_frame(
     Ok(buf)
 }
 
-fn cached_binary_response(s: &AppState, key: &str) -> axum::response::Response {
+fn cached_binary_response(
+    req_headers: &HeaderMap,
+    s: &AppState,
+    key: &str,
+) -> axum::response::Response {
     let snap = s.snapshot();
     let Some(buf) = snap.binary_cache.get(key).cloned() else {
         return (StatusCode::NOT_FOUND, "unknown buffer").into_response();
     };
+    cached_graph_response(req_headers, &snap, key, OCTET_CT, buf)
+}
+
+/// Serve a snapshot-cached `/graph/*` buffer zero-copy with revision ETag
+/// (`If-None-Match` -> 304) and `Accept-Encoding` compression (`zstd` / `gzip`).
+fn cached_graph_response(
+    req_headers: &HeaderMap,
+    snap: &GraphSnapshot,
+    cache_key: &str,
+    content_type: &'static str,
+    raw: Bytes,
+) -> axum::response::Response {
+    let etag = format!("\"rev-{}\"", snap.revision);
+    let etag_val = HeaderValue::from_str(&etag).expect("revision etag is valid ASCII");
+
+    if let Some(inm) = req_headers.get(header::IF_NONE_MATCH) {
+        if if_none_match_matches(inm, &etag) {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ETAG, etag_val);
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+            insert_graph_revision(&mut headers, snap.revision);
+            return (StatusCode::NOT_MODIFIED, headers).into_response();
+        }
+    }
+
+    let encoding = if raw.is_empty() {
+        ContentEncoding::Identity
+    } else {
+        negotiate_encoding(req_headers)
+    };
+    let body = snap.encoded_buffer(cache_key, &raw, encoding);
+
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(OCTET_CT));
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::ETAG, etag_val);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     insert_graph_revision(&mut headers, snap.revision);
-    // no-store, NOT immutable: these buffers are live state — /generate,
-    // /compute/soup, and vault reloads all swap them mid-session. A cached
-    // edges buffer from a previous graph poisons the client's consistency
-    // guard until it expires (the old `max-age=1y, immutable` did exactly
-    // that to the webview).
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    (StatusCode::OK, headers, buf.to_vec()).into_response()
+    match encoding {
+        ContentEncoding::Identity => {}
+        ContentEncoding::Gzip => {
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        ContentEncoding::Zstd => {
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+        }
+    }
+    (StatusCode::OK, headers, body).into_response()
+}
+
+fn if_none_match_matches(header_value: &HeaderValue, etag: &str) -> bool {
+    let list = header_value.to_str().unwrap_or_default();
+    list.split(',')
+        .map(str::trim)
+        .map(|tag| tag.strip_prefix("W/").unwrap_or(tag))
+        .any(|tag| tag == "*" || tag == etag)
+}
+
+/// Choose `zstd`, `gzip`, or `identity` per RFC 9110 `Accept-Encoding` q-values.
+fn negotiate_encoding(req_headers: &HeaderMap) -> ContentEncoding {
+    let mut zstd_q: Option<f32> = None;
+    let mut gzip_q: Option<f32> = None;
+    let mut wildcard_q: Option<f32> = None;
+
+    for val in req_headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(s) = val.to_str() else { continue };
+        for item in s.split(',') {
+            let mut parts = item.splitn(2, ';');
+            let Some(name) = parts.next().map(|n| n.trim().to_ascii_lowercase()) else {
+                continue;
+            };
+            let q = parts
+                .next()
+                .and_then(|p| {
+                    let p = p.trim();
+                    p.strip_prefix("q=")
+                        .or_else(|| p.strip_prefix("Q="))
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                })
+                .unwrap_or(1.0);
+            match name.as_str() {
+                "zstd" => zstd_q = Some(q),
+                "gzip" | "x-gzip" => gzip_q = Some(q),
+                "*" => wildcard_q = Some(q),
+                _ => {}
+            }
+        }
+    }
+
+    let z = zstd_q.or(wildcard_q).unwrap_or(0.0);
+    let g = gzip_q.or(wildcard_q).unwrap_or(0.0);
+    if z > 0.0 && z >= g {
+        ContentEncoding::Zstd
+    } else if g > 0.0 {
+        ContentEncoding::Gzip
+    } else {
+        ContentEncoding::Identity
+    }
 }
 
 #[cfg(test)]

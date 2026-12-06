@@ -812,9 +812,9 @@ async fn search_matches_returns_every_dense_index_with_its_snapshot_revision() {
     let revision = state.snapshot().revision;
     let mut expected: Vec<u32> = state
         .snapshot()
-        .id_to_idx
-        .iter()
-        .filter_map(|(id, &index)| id.starts_with("generate:test:matching-").then_some(index))
+        .node_ids()
+        .enumerate()
+        .filter_map(|(index, id)| id.starts_with("generate:test:matching-").then_some(index as u32))
         .collect();
     expected.sort_unstable();
 
@@ -1034,7 +1034,7 @@ async fn generate_ok_returns_graph_counts() {
 async fn generate_does_not_replace_active_graph_or_revision() {
     let state = state_with_graph(two_node_graph("hosted"));
     let before_revision = state.snapshot().revision;
-    let before_ids = state.snapshot().idx_to_id.clone();
+    let before_ids: Vec<String> = state.snapshot().node_ids().map(str::to_owned).collect();
     let app = graph_api::router(state.clone());
 
     let expr = r#"{
@@ -1064,7 +1064,14 @@ async fn generate_does_not_replace_active_graph_or_revision() {
     assert_eq!(generated["graph"]["nodes"].as_array().unwrap().len(), 2);
 
     assert_eq!(state.snapshot().revision, before_revision);
-    assert_eq!(state.snapshot().idx_to_id, before_ids);
+    assert_eq!(
+        state
+            .snapshot()
+            .node_ids()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+        before_ids
+    );
 }
 
 /// The embedded graph library is reachable server-side too: a `starGen` via the
@@ -2475,4 +2482,312 @@ async fn variables_overlay_applies_at_boot() {
     let body = json_body(response).await;
     assert_eq!(body["current"]["bank"], "boot-bank");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn graph_cached_endpoints_emit_etag_and_return_304_on_if_none_match() {
+    let state = state_with_graph(two_node_graph("etag"));
+    let revision = state.snapshot().revision;
+    let expected_etag = format!("\"rev-{revision}\"");
+    let app = graph_api::router(state);
+
+    for path in [
+        "/graph/ids",
+        "/graph/ids.bin",
+        "/graph/csr.bin",
+        "/graph/edges",
+        "/graph/positions",
+        "/graph/meta_summary",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path} status");
+        assert_eq!(
+            resp.headers().get("etag").and_then(|v| v.to_str().ok()),
+            Some(expected_etag.as_str()),
+            "{path} etag"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache"),
+            "{path} cache-control"
+        );
+        assert_eq!(
+            resp.headers().get("vary").and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding"),
+            "{path} vary"
+        );
+
+        let not_mod = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("if-none-match", &expected_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED, "{path} 304");
+        let body = to_bytes(not_mod.into_body(), 1 << 20).await.unwrap();
+        assert!(body.is_empty(), "{path} 304 body must be empty");
+
+        let mismatch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("if-none-match", "\"rev-99999999\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), StatusCode::OK, "{path} mismatched etag");
+    }
+
+    // Verify /graph/ids.bin decodes to the same ids as /graph/ids.
+    let ids_json: Vec<String> = serde_json::from_slice(
+        &to_bytes(
+            app.clone()
+                .oneshot(Request::builder().uri("/graph/ids").body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .into_body(),
+            1 << 20,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let ids_bin = to_bytes(
+        app.oneshot(
+            Request::builder()
+                .uri("/graph/ids.bin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_body(),
+        1 << 20,
+    )
+    .await
+    .unwrap();
+    let count = u32::from_le_bytes(ids_bin[0..4].try_into().unwrap()) as usize;
+    let mut pos = 4;
+    let mut decoded = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = u32::from_le_bytes(ids_bin[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        decoded.push(std::str::from_utf8(&ids_bin[pos..pos + len]).unwrap().to_owned());
+        pos += len;
+    }
+    assert_eq!(pos, ids_bin.len());
+    assert_eq!(decoded, ids_json);
+}
+
+#[tokio::test]
+async fn graph_endpoints_compress_with_gzip_and_zstd() {
+    use std::io::Read;
+
+    let mut graph = VaultGraph::new();
+    for i in 0..80 {
+        let mut node = VaultNode {
+            id: format!("memory-node-{i:04}-repeated-prefix-for-compression"),
+            meta: vault_data::NodeMeta {
+                source_id: "test".into(),
+                title: format!("Memory {i}"),
+                tags: vec![format!("group/{}", i % 4), "shared-tag".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        node.x = i as f32;
+        node.y = (i * 2) as f32;
+        graph.add_node(node);
+    }
+    for i in 0..79 {
+        graph.add_edge(VaultEdge::new(
+            format!("memory-node-{i:04}-repeated-prefix-for-compression"),
+            format!("memory-node-{:04}-repeated-prefix-for-compression", i + 1),
+        ));
+    }
+
+    let app = graph_api::router(state_with_graph(graph));
+    for path in ["/graph/ids", "/graph/edges", "/graph/csr.bin", "/graph/meta_summary"] {
+        let raw_resp = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(raw_resp.status(), StatusCode::OK);
+        assert!(raw_resp.headers().get("content-encoding").is_none());
+        let raw_bytes = to_bytes(raw_resp.into_body(), 4 << 20).await.unwrap();
+
+        let gz_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("accept-encoding", "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gz_resp.status(), StatusCode::OK);
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip"),
+            "{path} gzip content-encoding"
+        );
+        let gz_bytes = to_bytes(gz_resp.into_body(), 4 << 20).await.unwrap();
+        assert!(
+            gz_bytes.len() < raw_bytes.len(),
+            "{path} gzip ({}) must be smaller than raw ({})",
+            gz_bytes.len(),
+            raw_bytes.len()
+        );
+        let mut gz_decoded = Vec::new();
+        flate2::read::GzDecoder::new(gz_bytes.as_ref())
+            .read_to_end(&mut gz_decoded)
+            .unwrap();
+        assert_eq!(gz_decoded, raw_bytes.as_ref(), "{path} gzip round-trip");
+
+        let zst_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("accept-encoding", "zstd, gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zst_resp.status(), StatusCode::OK);
+        assert_eq!(
+            zst_resp
+                .headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("zstd"),
+            "{path} zstd content-encoding"
+        );
+        let zst_bytes = to_bytes(zst_resp.into_body(), 4 << 20).await.unwrap();
+        assert!(
+            zst_bytes.len() < raw_bytes.len(),
+            "{path} zstd ({}) must be smaller than raw ({})",
+            zst_bytes.len(),
+            raw_bytes.len()
+        );
+        let zst_decoded = zstd::stream::decode_all(zst_bytes.as_ref()).unwrap();
+        assert_eq!(zst_decoded, raw_bytes.as_ref(), "{path} zstd round-trip");
+    }
+}
+
+#[tokio::test]
+async fn node_meta_restores_stripped_body_from_search_index() {
+    struct BodyLoader;
+    impl Loader for BodyLoader {
+        fn name(&self) -> &str {
+            "test-hindsight"
+        }
+
+        fn schema(&self) -> ImporterSchema {
+            ImporterSchema::new(
+                "httpjson",
+                vec![
+                    DiscoveryField::new("id", DiscoveryFieldType::Keyword, true).searchable(2),
+                    DiscoveryField::new("title", DiscoveryFieldType::Text, true).searchable(4),
+                    DiscoveryField::new("tags", DiscoveryFieldType::KeywordList, true)
+                        .searchable(2)
+                        .facetable(),
+                    DiscoveryField::new("body", DiscoveryFieldType::Text, false)
+                        .searchable(4)
+                        .snippet(),
+                ],
+                vec![EdgeTypeSchema::directed("reference", "test edge")],
+                TagHierarchySchema::slash(),
+            )
+        }
+
+        fn load(&self) -> LoadResult {
+            LoadResult {
+                graph: VaultGraph::new(),
+                search_documents: Vec::new(),
+                unresolved: Vec::new(),
+            }
+        }
+    }
+
+    let importer = trust_test_importer(Box::new(BodyLoader));
+
+    let full_body = "Full memory text stored only in Tantivy to save RSS.";
+    let node_id = "httpjson:test-hindsight:mem-42";
+    let mut graph = VaultGraph::new();
+    let mut meta = vault_data::NodeMeta::new("test-hindsight", "Memory 42");
+    meta.frontmatter
+        .insert("body".into(), serde_json::json!(full_body));
+    meta.frontmatter
+        .insert("fact_type".into(), serde_json::json!("world"));
+    graph.add_node(VaultNode {
+        id: node_id.into(),
+        meta,
+        ..Default::default()
+    });
+    let loaded = LoadResult {
+        graph,
+        search_documents: vec![SearchDocument::new(node_id)
+            .with("id", node_id)
+            .with("title", "Memory 42")
+            .with("tags", serde_json::json!([]))
+            .with("body", full_body)],
+        unresolved: Vec::new(),
+    };
+
+    let state = AppState::new(
+        std::path::PathBuf::from("/nonexistent-vault-for-test"),
+        importer,
+        loaded,
+        None,
+        graph_api::compute_broker::ComputeBroker::new(),
+        Arc::new(graph_api::progress::ProgressLog::new()),
+    )
+    .expect("build state");
+
+    assert!(
+        !state
+            .snapshot()
+            .graph
+            .nodes
+            .get(node_id)
+            .unwrap()
+            .meta
+            .frontmatter
+            .contains_key("body"),
+        "body must be stripped from in-memory VaultNode frontmatter"
+    );
+
+    let app = graph_api::router(state);
+    let meta = node_meta_of(&app, node_id).await;
+    let fm: serde_json::Value = serde_json::from_str(&meta.frontmatter_json).unwrap();
+    assert_eq!(fm["body"], serde_json::json!(full_body));
+    assert_eq!(fm["fact_type"], serde_json::json!("world"));
+    let body_fact = meta
+        .facts
+        .iter()
+        .find(|f| f.key == "body")
+        .expect("body fact restored");
+    assert_eq!(body_fact.value_json, serde_json::to_string(full_body).unwrap());
 }

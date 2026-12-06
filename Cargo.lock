@@ -1741,6 +1741,7 @@ dependencies = [
  "clap",
  "data-loader",
  "dotenvy",
+ "flate2",
  "futures",
  "github-importer",
  "graph-compute",
@@ -1762,6 +1763,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "tantivy",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tonic 0.12.3",
@@ -1773,6 +1775,7 @@ dependencies = [
  "urlencoding",
  "vault-data",
  "vault-links",
+ "zstd",
 ]
 
 [[package]]
