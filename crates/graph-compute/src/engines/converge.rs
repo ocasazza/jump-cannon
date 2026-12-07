@@ -15,6 +15,9 @@ pub struct ConvergeDetector {
     tolerance: f32,
     /// Consecutive under-tolerance steps required before halting.
     converge_steps: u64,
+    /// Steps after a reset during which the tolerance test is not counted:
+    /// force layouts start with small step sizes and would trip it at once.
+    grace_steps: u64,
     /// Maximum total frames before forced halt (0 = unlimited).
     max_frames: u64,
     /// Step count since last reset.
@@ -31,11 +34,13 @@ impl ConvergeDetector {
     /// Default values, overridable via env:
     /// - `GRAPH_COMPUTE_CONVERGE_TOLERANCE` (default 0.0001)
     /// - `GRAPH_COMPUTE_CONVERGE_STEPS` (default 10)
+    /// - `GRAPH_COMPUTE_CONVERGE_GRACE` (default 500)
     /// - `GRAPH_COMPUTE_MAX_FRAMES` (default 0 = unlimited)
     pub fn default_for_nodes(n_nodes: usize) -> Self {
         Self {
             tolerance: parse_env_f32("GRAPH_COMPUTE_CONVERGE_TOLERANCE", 0.0001),
             converge_steps: parse_env_u64("GRAPH_COMPUTE_CONVERGE_STEPS", 10),
+            grace_steps: parse_env_u64("GRAPH_COMPUTE_CONVERGE_GRACE", 500),
             max_frames: parse_env_u64("GRAPH_COMPUTE_MAX_FRAMES", 0),
             frame_count: 0,
             prev: vec![0.0f32; 3 * n_nodes],
@@ -53,6 +58,7 @@ impl ConvergeDetector {
         self.halted = false;
         self.tolerance = parse_env_f32("GRAPH_COMPUTE_CONVERGE_TOLERANCE", 0.0001);
         self.converge_steps = parse_env_u64("GRAPH_COMPUTE_CONVERGE_STEPS", 10);
+        self.grace_steps = parse_env_u64("GRAPH_COMPUTE_CONVERGE_GRACE", 500);
         self.max_frames = parse_env_u64("GRAPH_COMPUTE_MAX_FRAMES", 0);
     }
 
@@ -98,7 +104,7 @@ impl ConvergeDetector {
         let extent = ((max_x - min_x).max(max_y - min_y).max(max_z - min_z)).max(1.0);
         let normalized_disp = mean_disp / extent;
 
-        if normalized_disp < self.tolerance {
+        if self.frame_count > self.grace_steps && normalized_disp < self.tolerance {
             self.under_count += 1;
         } else {
             self.under_count = 0;
@@ -156,6 +162,7 @@ mod tests {
         let mut d = ConvergeDetector {
             tolerance: 0.01,
             converge_steps: 3,
+            grace_steps: 0,
             max_frames: 0,
             frame_count: 0,
             prev: vec![0.0f32; 6], // 2 nodes
@@ -187,6 +194,7 @@ mod tests {
         let mut d = ConvergeDetector {
             tolerance: 0.01,
             converge_steps: 3,
+            grace_steps: 0,
             max_frames: 0,
             frame_count: 0,
             prev: vec![0.0f32; 6],
@@ -212,6 +220,7 @@ mod tests {
         let mut d = ConvergeDetector {
             tolerance: 0.0001,
             converge_steps: 100, // unreachable
+            grace_steps: 0,
             max_frames: 5,
             frame_count: 0,
             prev: vec![0.0f32; 6],
@@ -238,6 +247,7 @@ mod tests {
         let mut d = ConvergeDetector {
             tolerance: 0.01,
             converge_steps: 2,
+            grace_steps: 0,
             max_frames: 0,
             frame_count: 0,
             prev: vec![0.0f32; 6],
@@ -274,6 +284,7 @@ mod tests {
         let mut d = ConvergeDetector {
             tolerance: 0.01,
             converge_steps: 3,
+            grace_steps: 0,
             max_frames: 0,
             frame_count: 0,
             prev: vec![0.0; 3], // 1 node
@@ -286,5 +297,32 @@ mod tests {
         assert!(!d.update(&pos, 2));
         assert_eq!(d.prev.len(), 6);
         assert_eq!(d.frame_count, 1);
+    }
+
+    #[test]
+    fn grace_steps_block_halt_while_the_layout_warms_up() {
+        let mut d = ConvergeDetector {
+            tolerance: 0.01,
+            converge_steps: 3,
+            grace_steps: 20,
+            max_frames: 0,
+            frame_count: 0,
+            prev: vec![0.0f32; 6],
+            under_count: 0,
+            halted: false,
+        };
+        let mut pos = vec![10.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!(!d.update(&pos, 2));
+        // Tiny moves that would halt after 3 steps without a grace period.
+        for _ in 0..19 {
+            pos[0] += 0.0001;
+            assert!(!d.update(&pos, 2), "halted during grace at frame {}", d.frame_count());
+        }
+        let mut halted = false;
+        for _ in 0..3 {
+            pos[0] += 0.0001;
+            halted = d.update(&pos, 2);
+        }
+        assert!(halted);
     }
 }

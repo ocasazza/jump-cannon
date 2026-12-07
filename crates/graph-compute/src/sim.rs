@@ -524,17 +524,28 @@ impl SimState {
             && selection_generation == current_generation
             && !self.needs_engine_init.load(Ordering::Acquire)
         {
-            if let Some(active) = self.active.lock().await.as_ref() {
-                return Ok(active.engine.descriptor().id);
+            // A halted engine is re-inited below: same-generation reconnects
+            // keep a running layout, not a stopped one.
+            let running = self
+                .active
+                .lock()
+                .await
+                .as_ref()
+                .map(|a| (a.engine.is_halted(), a.engine.descriptor().id));
+            match running {
+                Some((false, id)) => return Ok(id),
+                Some((true, _)) => {}
+                None => {
+                    // The simulation loop temporarily owns the active engine.
+                    // Returning here is the critical no-reset reconnect behavior.
+                    let effective = self.engine_status.read().await.effective_layout_id;
+                    return Ok(if effective.is_empty() {
+                        self.registry.default_id()
+                    } else {
+                        effective
+                    });
+                }
             }
-            // The simulation loop temporarily owns the active engine. Returning
-            // here is the critical no-reset reconnect behavior.
-            let effective = self.engine_status.read().await.effective_layout_id;
-            return Ok(if effective.is_empty() {
-                self.registry.default_id()
-            } else {
-                effective
-            });
         }
         let graph_revision = self.graph_revision.load(Ordering::Acquire);
         let graph = self.graph.read().await.clone(); // Arc clone — cheap
