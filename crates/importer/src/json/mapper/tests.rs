@@ -1004,3 +1004,71 @@ fn collapse_on_without_declared_field_rejected() {
     let message = error.to_string();
     assert!(message.contains("collapsed_count"), "{message}");
 }
+
+// ---------------------------------------------------------------------------
+// exclude_values / exclude_prefixes / drop_isolated tests
+// ---------------------------------------------------------------------------
+
+fn hub_mapper() -> ManifestMapper {
+    let toml = COLLAPSE_PACKAGE
+        .replace(
+            "[parser.collections.nodes.collapse_on]\npointer = \"/text\"\n",
+            "",
+        )
+        .replace(
+            "match_on = \"title\"\n",
+            "match_on = \"title\"\nexclude_values = [\"User\"]\nexclude_prefixes = [\"tool:\"]\n",
+        )
+        .replace(
+            "node_type = \"memory\"\n",
+            "node_type = \"memory\"\ndrop_isolated = true\n",
+        );
+    ManifestMapper::new(
+        ValidatedPackage::from_toml_bytes(toml.as_bytes()).expect("hub package validates"),
+        Namespace::new(SOURCE_KIND, "omp").expect("namespace"),
+    )
+}
+
+fn hub_records() -> Vec<DecodedRecord> {
+    vec![
+        record(
+            "memories",
+            json!({"items": [
+                {"id": "u1", "text": "a", "entities": "user, tofu"},
+                {"id": "u2", "text": "b", "entities": "user, tool:nix"},
+                {"id": "u3", "text": "c", "entities": "user"}
+            ]}),
+        ),
+        record(
+            "entities",
+            json!({"items": [
+                {"id": "e1", "name": "tofu"},
+                {"id": "e2", "name": "user"},
+                {"id": "e3", "name": "tool:nix"}
+            ]}),
+        ),
+        record("links", json!({"edges": []})),
+    ]
+}
+
+#[test]
+fn excluded_edge_values_and_prefixes_emit_no_edge_and_no_unresolved() {
+    let result = hub_mapper().map(hub_records()).expect("mapping succeeds");
+    assert!(has_edge(&result, "u1", "entity:e1"));
+    assert!(!has_edge(&result, "u1", "entity:e2"));
+    assert!(!has_edge(&result, "u2", "entity:e2"));
+    assert!(!has_edge(&result, "u2", "entity:e3"));
+    assert!(result.unresolved.is_empty(), "{:?}", result.unresolved);
+}
+
+#[test]
+fn drop_isolated_removes_edgeless_nodes_and_their_search_documents() {
+    let result = hub_mapper().map(hub_records()).expect("mapping succeeds");
+    // u2 and u3 only named excluded entities, so they have no edges.
+    assert!(result.graph.nodes.contains_key(&node_id("u1")));
+    assert!(!result.graph.nodes.contains_key(&node_id("u2")));
+    assert!(!result.graph.nodes.contains_key(&node_id("u3")));
+    // Entities are not drop_isolated and stay.
+    assert!(result.graph.nodes.contains_key(&node_id("entity:e2")));
+    assert_eq!(result.search_documents.len(), result.graph.nodes.len());
+}

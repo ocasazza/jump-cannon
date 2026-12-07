@@ -234,6 +234,9 @@ pub struct NodeRules {
     /// canonical choice is deterministic regardless of page order.
     #[serde(default)]
     pub collapse_on: Option<CollapseOn>,
+    /// Drop this collection's nodes that end the import with no edge.
+    #[serde(default)]
+    pub drop_isolated: bool,
 }
 
 /// Configuration for collapsing duplicate node documents by a shared value.
@@ -334,6 +337,13 @@ pub struct EdgeRule {
     pub target_collection: String,
     #[serde(default)]
     pub match_on: MatchOn,
+    /// Values (compared case-insensitively) that produce no edge, e.g. generic
+    /// entities that would join most nodes into one hub.
+    #[serde(default)]
+    pub exclude_values: Vec<String>,
+    /// Value prefixes (case-insensitive) that produce no edge.
+    #[serde(default)]
+    pub exclude_prefixes: Vec<String>,
 }
 
 /// How an edge value resolves to a target node.
