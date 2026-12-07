@@ -196,8 +196,19 @@ impl Compute for ComputeService {
         // already running" (the Phase-1 startup default). Otherwise we (re)init
         // the active engine from the registry. Single-worker model: there is
         // one active engine per process, so a select swaps it for everyone.
+        // A halted engine stays halted until re-inited, so a client that names
+        // a layout gets a fresh run instead of the stopped one.
+        let active_halted = !req.layout_id.is_empty()
+            && self
+                .state
+                .active
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|a| a.engine.is_halted());
         let want_select = self.state.needs_engine_init.load(Ordering::Acquire)
             || req.selection_generation > current_generation
+            || active_halted
             || (req.selection_generation == 0
                 && (!req.layout_id.is_empty() || req.params.is_some()));
         if want_select {
@@ -844,13 +855,13 @@ mod tests {
         // Run to halt.
         let small = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let mut halted = false;
-        for _ in 0..20 {
+        for _ in 0..600 {
             if d.update(&small, 2) {
                 halted = true;
                 break;
             }
         }
-        // Should halt within 10 steps (default converge_steps).
+        // Halts after the 500-step grace plus 10 converge steps (defaults).
         assert!(halted);
         assert!(d.is_halted());
         // Reset.
