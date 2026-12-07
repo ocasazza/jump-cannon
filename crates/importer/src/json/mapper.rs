@@ -356,6 +356,32 @@ impl GraphMapper for ManifestMapper {
             }
         }
 
+        let isolated_collections: Vec<&str> = self
+            .config()
+            .collections
+            .iter()
+            .filter_map(|c| match &c.produces {
+                Produces::Nodes(rules) if rules.drop_isolated => Some(c.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !isolated_collections.is_empty() {
+            let connected: std::collections::HashSet<&str> = graph
+                .edges
+                .iter()
+                .flat_map(|e| [e.source.as_str(), e.target.as_str()])
+                .collect();
+            let drop: std::collections::HashSet<String> = isolated_collections
+                .iter()
+                .filter_map(|name| by_local.get(name))
+                .flat_map(|nodes| nodes.values())
+                .map(|node| node.node_id.clone())
+                .filter(|id| !connected.contains(id.as_str()))
+                .collect();
+            graph.nodes.retain(|id, _| !drop.contains(id));
+            search_documents.retain(|d| !drop.contains(&d.node_id));
+        }
+
         Ok(LoadResult {
             graph,
             search_documents,
@@ -395,6 +421,15 @@ impl ManifestMapper {
     ) {
         let target_collection = rule.target_collection.as_str();
         for value in rule_values(rule.transform, document, &rule.value_pointer) {
+            let lower = value.to_lowercase();
+            if rule.exclude_values.iter().any(|v| v.to_lowercase() == lower)
+                || rule
+                    .exclude_prefixes
+                    .iter()
+                    .any(|p| lower.starts_with(&p.to_lowercase()))
+            {
+                continue;
+            }
             let resolved = match rule.match_on {
                 MatchOn::Id => {
                     // Stored keys are prefixed local ids; the referencing
