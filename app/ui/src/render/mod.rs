@@ -23,6 +23,7 @@ pub mod camera;
 pub mod data;
 pub mod pipelines;
 pub mod region_map;
+pub(crate) mod stream_interp;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;

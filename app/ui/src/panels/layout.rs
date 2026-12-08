@@ -49,6 +49,7 @@ use graph_layouts::{
 
 use crate::api::{self, get_json, put_json, put_raw_json};
 use crate::render;
+use crate::render::stream_interp::StreamInterp;
 use crate::Ctx;
 use panel_kit::widgets::forms::{CheckRow, IntRow, Slider, TextRow};
 use panel_kit::widgets::selection::SelectableCard;
@@ -1305,26 +1306,18 @@ impl Default for RemoteFa2Settings {
     }
 }
 
-/// Writes only the contiguous span of vec4 positions that differ from the
-/// last upload; a settled layout re-uploads nothing.
-fn upload_changed(queue: &wgpu::Queue, buf: &wgpu::Buffer, uploaded: &mut Vec<f32>, next: Vec<f32>) {
-    if uploaded.len() != next.len() {
-        queue.write_buffer(buf, 0, bytemuck::cast_slice(&next));
-        *uploaded = next;
-        return;
-    }
-    let nodes = next.len() / 4;
-    let differs = |i: usize| next[i * 4..i * 4 + 4] != uploaded[i * 4..i * 4 + 4];
-    let Some(first) = (0..nodes).find(|&i| differs(i)) else {
-        return;
-    };
-    let last = (first..nodes).rev().find(|&i| differs(i)).unwrap_or(first);
-    queue.write_buffer(
-        buf,
-        (first * 16) as u64,
-        bytemuck::cast_slice(&next[first * 4..(last + 1) * 4]),
-    );
-    *uploaded = next;
+/// Latest latched stream frame for the active graph, as vec4-stride
+/// positions. Frames whose `n` mismatches the local topology are dropped —
+/// guards against a worker that hasn't picked up the same graph load yet.
+fn take_stream_frame(latch: &Latch, n_nodes: u32) -> Option<(u64, Vec<f32>)> {
+    let bytes = latch.lock().ok()?.take()?;
+    let (graph_revision, selection_generation, frame, n, positions) = parse_frame(&bytes)?;
+    (frame_matches_active_graph(graph_revision, selection_generation) && n == n_nodes && n > 0)
+        .then_some((frame, positions))
+}
+
+fn stream_frame_pending(latch: &Latch) -> bool {
+    latch.lock().map(|g| g.is_some()).unwrap_or(false)
 }
 
 /// Shared latch — the WS consumer task drops the latest raw frame here
@@ -1465,8 +1458,7 @@ async fn ws_consumer_loop(url: String, base_backoff_ms: u32, latch: Latch) {
 }
 
 /// Generic remote bridge: consumes the versioned `/graph/layout/stream` and
-/// writes the latched frames into the shared positions buffer each tick.
-/// No compute pass — purely a "remote sink".
+/// tweens the shared positions buffer toward each latched frame.
 struct RemoteFa2Layout {
     settings: RemoteFa2Settings,
     latch: Latch,
@@ -1474,8 +1466,8 @@ struct RemoteFa2Layout {
     spawned_url: Option<String>,
     /// Frame number from the last consumed WebSocket frame (0 = none yet).
     last_frame: u64,
-    /// Positions last written to the GPU buffer (vec4 stride).
-    uploaded: Vec<f32>,
+    /// Tween from the displayed positions toward the latest frame.
+    interp: StreamInterp,
 }
 
 impl RemoteFa2Layout {
@@ -1486,7 +1478,7 @@ impl RemoteFa2Layout {
             n_nodes: 0,
             spawned_url: None,
             last_frame: 0,
-            uploaded: Vec::new(),
+            interp: StreamInterp::default(),
         }
     }
 
@@ -1549,37 +1541,25 @@ impl PhysicsLayout for RemoteFa2Layout {
         _positions_buf: &wgpu::Buffer,
     ) -> Result<(), String> {
         self.n_nodes = graph.nodes.len() as u32;
+        self.interp.reset();
         self.ensure_stream();
         Ok(())
     }
 
     fn step_with_encoder(
         &mut self,
-        _device: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut wgpu::CommandEncoder,
         positions_buf: &wgpu::Buffer,
     ) {
         self.ensure_stream();
-        let raw = match self.latch.lock() {
-            Ok(mut g) => g.take(),
-            Err(_) => return,
-        };
-        let Some(bytes) = raw else { return };
-        let Some((graph_revision, selection_generation, frame, n, positions)) =
-            parse_frame(&bytes)
-        else {
-            return;
-        };
-        if !frame_matches_active_graph(graph_revision, selection_generation) {
-            return;
-        }
-        // Frames whose n mismatches the local topology are dropped — guards
-        // against a worker that hasn't picked up the same graph load yet.
-        if n == self.n_nodes && self.n_nodes > 0 {
-            upload_changed(queue, positions_buf, &mut self.uploaded, positions);
+        let now = js_sys::Date::now();
+        if let Some((frame, positions)) = take_stream_frame(&self.latch, self.n_nodes) {
+            self.interp.push(device, queue, encoder, positions_buf, positions, now);
             self.last_frame = frame;
         }
+        self.interp.advance(device, queue, encoder, positions_buf, now);
     }
 
     fn set_settings(&mut self, settings: Self::Settings) {
@@ -1588,10 +1568,10 @@ impl PhysicsLayout for RemoteFa2Layout {
     fn settings(&self) -> &Self::Settings {
         &self.settings
     }
+    /// Busy while a frame waits in the latch or a tween is in flight, so the
+    /// render loop keeps drawing; idle once the stream goes quiet.
     fn is_halted(&self) -> bool {
-        // Halted when no new frame arrived since last step (last_frame unchanged).
-        // The initial state (last_frame == 0) means no frames ever arrived.
-        true
+        !self.interp.is_active() && !stream_frame_pending(&self.latch)
     }
 }
 
@@ -1603,8 +1583,8 @@ struct RemoteGeometricLayout {
     n_nodes: u32,
     spawned_url: Option<String>,
     last_frame: u64,
-    /// Positions last written to the GPU buffer (vec4 stride).
-    uploaded: Vec<f32>,
+    /// Tween from the displayed positions toward the latest frame.
+    interp: StreamInterp,
 }
 
 impl RemoteGeometricLayout {
@@ -1615,7 +1595,7 @@ impl RemoteGeometricLayout {
             n_nodes: 0,
             spawned_url: None,
             last_frame: 0,
-            uploaded: Vec::new(),
+            interp: StreamInterp::default(),
         }
     }
 
@@ -1673,37 +1653,27 @@ impl PhysicsLayout for RemoteGeometricLayout {
         _positions_buf: &wgpu::Buffer,
     ) -> Result<(), String> {
         self.n_nodes = graph.nodes.len() as u32;
+        self.interp.reset();
         self.ensure_stream();
         Ok(())
     }
 
     fn step_with_encoder(
         &mut self,
-        _device: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut wgpu::CommandEncoder,
         positions_buf: &wgpu::Buffer,
     ) {
         // Settings-only updates (CPU↔GPU toggle, lens edits) change the
         // effective URL without a layout swap — respawn here.
         self.ensure_stream();
-        let raw = match self.latch.lock() {
-            Ok(mut g) => g.take(),
-            Err(_) => return,
-        };
-        let Some(bytes) = raw else { return };
-        let Some((graph_revision, selection_generation, frame, n, positions)) =
-            parse_frame(&bytes)
-        else {
-            return;
-        };
-        if !frame_matches_active_graph(graph_revision, selection_generation) {
-            return;
-        }
-        if n == self.n_nodes && self.n_nodes > 0 {
-            upload_changed(queue, positions_buf, &mut self.uploaded, positions);
+        let now = js_sys::Date::now();
+        if let Some((frame, positions)) = take_stream_frame(&self.latch, self.n_nodes) {
+            self.interp.push(device, queue, encoder, positions_buf, positions, now);
             self.last_frame = frame;
         }
+        self.interp.advance(device, queue, encoder, positions_buf, now);
     }
 
     fn set_settings(&mut self, settings: Self::Settings) {
@@ -1713,7 +1683,7 @@ impl PhysicsLayout for RemoteGeometricLayout {
         &self.settings
     }
     fn is_halted(&self) -> bool {
-        true
+        !self.interp.is_active() && !stream_frame_pending(&self.latch)
     }
 }
 
