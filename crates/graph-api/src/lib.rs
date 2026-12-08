@@ -55,12 +55,13 @@ pub async fn build_world_state(
             });
         }
     };
+    let stale = data_loader::Importer::served_stale(&importer);
     // The snapshot build (Tantivy index, binary caches, metrics) is CPU-heavy
     // and synchronous; keep it off the async runtime so it doesn't starve HTTP
     // handlers during a large import.
     let vault_root2 = vault_root.clone();
     let progress2 = std::sync::Arc::clone(&progress);
-    tokio::task::spawn_blocking(move || {
+    let state = tokio::task::spawn_blocking(move || {
         AppState::new(
             vault_root2,
             importer,
@@ -73,5 +74,17 @@ pub async fn build_world_state(
     .await
     .map_err(|error| data_loader::ImportError::Map {
         message: format!("snapshot build panicked: {error}"),
-    })?
+    })??;
+    if stale {
+        spawn_revalidation(&state);
+    }
+    Ok(state)
+}
+
+/// Re-import once in the background after an initial load served stale
+/// cached pages; the reload swaps the snapshot only if the source changed.
+pub fn spawn_revalidation(state: &AppState) {
+    tracing::info!("initial import used stale cached pages; revalidating in background");
+    let state = state.clone();
+    tokio::spawn(async move { watcher::reload(&state).await });
 }
