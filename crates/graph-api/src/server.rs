@@ -2628,6 +2628,11 @@ async fn layout_stream_loop(
 /// Wire format (little-endian):
 /// `[u64 graph_revision][u64 selection_generation][u64 frame]`
 /// `[u32 n_nodes][raw xyz f32 positions]`.
+/// Layout-stream body format after the 28-byte header: a `u32` format id,
+/// per-axis `min` and `step` (`f32` x3 each), then `u16` xyz per node, decoded
+/// as `min + q * step`. Half the bytes of raw `f32` xyz.
+const LAYOUT_FRAME_FORMAT_Q16: u32 = 2;
+
 fn encode_layout_frame(
     frame: &graph_compute::proto::PositionDelta,
     expected_revision: u64,
@@ -2638,12 +2643,49 @@ fn encode_layout_frame(
     {
         return Err(());
     }
-    let mut buf = Vec::with_capacity(28 + frame.positions.len());
+    let n = frame.n_nodes as usize;
+    if frame.positions.len() != n * 12 {
+        return Err(());
+    }
+    let value = |i: usize| {
+        let b = &frame.positions[i * 4..i * 4 + 4];
+        f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    };
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for i in 0..n * 3 {
+        let v = value(i);
+        if v.is_finite() {
+            min[i % 3] = min[i % 3].min(v);
+            max[i % 3] = max[i % 3].max(v);
+        }
+    }
+    let mut step = [1.0f32; 3];
+    for a in 0..3 {
+        if !min[a].is_finite() {
+            min[a] = 0.0;
+        } else if max[a] > min[a] {
+            step[a] = (max[a] - min[a]) / f32::from(u16::MAX);
+        }
+    }
+    let mut buf = Vec::with_capacity(56 + n * 6);
     buf.extend_from_slice(&frame.graph_revision.to_le_bytes());
     buf.extend_from_slice(&frame.selection_generation.to_le_bytes());
     buf.extend_from_slice(&frame.frame.to_le_bytes());
     buf.extend_from_slice(&frame.n_nodes.to_le_bytes());
-    buf.extend_from_slice(&frame.positions);
+    buf.extend_from_slice(&LAYOUT_FRAME_FORMAT_Q16.to_le_bytes());
+    for v in min.iter().chain(step.iter()) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for i in 0..n * 3 {
+        let v = value(i);
+        let q = if v.is_finite() {
+            ((v - min[i % 3]) / step[i % 3]).round().clamp(0.0, f32::from(u16::MAX)) as u16
+        } else {
+            0
+        };
+        buf.extend_from_slice(&q.to_le_bytes());
+    }
     Ok(buf)
 }
 
@@ -2780,9 +2822,31 @@ mod tests {
         assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 7);
         assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 9);
         assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 1);
-        assert_eq!(&bytes[28..], frame.positions);
+        assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), LAYOUT_FRAME_FORMAT_Q16);
+        assert_eq!(bytes.len(), 56 + 6);
         assert!(encode_layout_frame(&frame, 41, 7).is_err());
         assert!(encode_layout_frame(&frame, 42, 6).is_err());
+    }
+
+    #[test]
+    fn layout_frame_q16_round_trips_within_one_step() {
+        let xyz: Vec<f32> = (0..300).map(|i| ((i * 37) % 101) as f32 * 3.7 - 150.0).collect();
+        let frame = graph_compute::proto::PositionDelta {
+            frame: 1,
+            positions: xyz.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            n_nodes: 100,
+            graph_revision: 3,
+            selection_generation: 5,
+        };
+        let bytes = encode_layout_frame(&frame, 3, 5).expect("matching session");
+        let f = |o: usize| f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let (min, step) = ([f(32), f(36), f(40)], [f(44), f(48), f(52)]);
+        for (i, want) in xyz.iter().enumerate() {
+            let o = 56 + i * 2;
+            let q = u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+            let got = min[i % 3] + f32::from(q) * step[i % 3];
+            assert!((got - want).abs() <= step[i % 3] * 0.5 + 1e-3, "component {i}: {got} vs {want}");
+        }
     }
 
     #[test]
