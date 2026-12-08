@@ -49,6 +49,8 @@ const WORKGROUP_SIZE: u32 = 64;
 /// Octree sentinel: empty child slot / end-of-walk / "this node is internal".
 const OCT_END: u32 = u32::MAX;
 const OCT_BODY_INTERNAL: u32 = u32::MAX;
+/// Below this body count the sequential octree build is faster than spawning threads.
+const PARALLEL_BUILD_MIN_BODIES: u32 = 4096;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Debug)]
@@ -770,6 +772,209 @@ impl OctreeBuild {
     /// tree is still a valid (slightly weaker) repulsion field rather than a
     /// crash. Returns 0 when there is nothing to build.
     fn rebuild(&mut self, positions: &[f32], mass: &[f32], n_bodies: u32, max_nodes: u32) -> u32 {
+        if n_bodies >= PARALLEL_BUILD_MIN_BODIES
+            && positions.len() >= (n_bodies as usize) * 4
+            && self.rebuild_parallel(positions, mass, n_bodies, max_nodes)
+        {
+            return self.nodes.len() as u32;
+        }
+        self.rebuild_sequential(positions, mass, n_bodies, max_nodes)
+    }
+
+    /// Bounding cube (center, padded half-extent) of the finite positions.
+    fn bounds(positions: &[f32], n_bodies: u32) -> ([f32; 3], f32) {
+        let mut mn = [f32::INFINITY; 3];
+        let mut mx = [f32::NEG_INFINITY; 3];
+        for i in 0..n_bodies as usize {
+            for k in 0..3 {
+                let v = positions[i * 4 + k];
+                if !v.is_finite() {
+                    continue;
+                }
+                if v < mn[k] {
+                    mn[k] = v;
+                }
+                if v > mx[k] {
+                    mx[k] = v;
+                }
+            }
+        }
+        if !mn[0].is_finite() {
+            mn = [-1.0; 3];
+            mx = [1.0; 3];
+        }
+        let center = [
+            0.5 * (mn[0] + mx[0]),
+            0.5 * (mn[1] + mx[1]),
+            0.5 * (mn[2] + mx[2]),
+        ];
+        let mut half = ((mx[0] - mn[0]).max(mx[1] - mn[1]).max(mx[2] - mn[2])) * 0.5;
+        if !half.is_finite() || half <= 0.0 {
+            half = 1.0;
+        }
+        // Pad slightly so points on the bbox edge land inside the root.
+        (center, half * 1.05)
+    }
+
+    /// Builds the 64 depth-2 subtrees on worker threads and splices them under
+    /// a root and up to 8 depth-1 internal nodes. Same node format, COM pass and
+    /// ropes as the sequential build. Returns false (tree left empty) when the
+    /// merged tree would exceed `max_nodes`; the caller then builds sequentially.
+    fn rebuild_parallel(&mut self, positions: &[f32], mass: &[f32], n_bodies: u32, max_nodes: u32) -> bool {
+        self.nodes.clear();
+        self.children.clear();
+        let (center, half) = Self::bounds(positions, n_bodies);
+        let root4 = [center[0], center[1], center[2], half];
+
+        // Bucket bodies by (depth-1 octant, depth-2 octant); input order is
+        // kept inside each bucket so the build is deterministic.
+        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); 64];
+        for body in 0..n_bodies {
+            let b = body as usize * 4;
+            let p = [positions[b], positions[b + 1], positions[b + 2]];
+            if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+                continue;
+            }
+            let o1 = Self::octant_for(&root4, p);
+            let (c1, h1) = Self::child_center(&root4, o1);
+            let o2 = Self::octant_for(&[c1[0], c1[1], c1[2], h1], p);
+            buckets[(o1 * 8 + o2) as usize].push(body);
+        }
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16);
+        let per = 64usize.div_ceil(threads);
+        let subtrees: Vec<Option<OctreeBuild>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = buckets
+                .chunks(per)
+                .enumerate()
+                .map(|(chunk, group)| {
+                    scope.spawn(move || {
+                        group
+                            .iter()
+                            .enumerate()
+                            .map(|(k, bodies)| {
+                                if bodies.is_empty() {
+                                    return None;
+                                }
+                                let slot = (chunk * per + k) as u32;
+                                let (c1, h1) = Self::child_center(&root4, slot / 8);
+                                let (c2, h2) = Self::child_center(&[c1[0], c1[1], c1[2], h1], slot % 8);
+                                let mut sub = OctreeBuild::default();
+                                sub.push_internal(c2, h2);
+                                for &body in bodies {
+                                    let b = body as usize * 4;
+                                    let bm = mass.get(body as usize).copied().unwrap_or(1.0).max(1e-3);
+                                    let p = [positions[b], positions[b + 1], positions[b + 2]];
+                                    if sub.insert_body(0, p, body, bm, u32::MAX).is_err() {
+                                        break;
+                                    }
+                                }
+                                sub.aggregate_com_postorder();
+                                sub.assign_ropes();
+                                Some(sub)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("octree subtree build panicked"))
+                .collect()
+        });
+
+        let level1 = (0..8u32)
+            .filter(|o1| (0..8).any(|o2| subtrees[(o1 * 8 + o2) as usize].is_some()))
+            .count();
+        let total = 1
+            + level1
+            + subtrees.iter().flatten().map(|s| s.nodes.len()).sum::<usize>();
+        if total > max_nodes as usize {
+            return false;
+        }
+
+        // Layout: root, the non-empty depth-1 nodes, then each subtree in
+        // (o1, o2) order. Subtree-local links are shifted by the subtree's
+        // offset; a local `skip == OCT_END` means "leave the subtree", which
+        // globally is the next sibling subtree, else the depth-1 node's skip.
+        self.push_internal(center, half);
+        let mids: Vec<u32> = (0..8u32)
+            .filter(|o1| (0..8).any(|o2| subtrees[(o1 * 8 + o2) as usize].is_some()))
+            .collect();
+        let mut mid_idx = Vec::with_capacity(mids.len());
+        for &o1 in &mids {
+            let (c1, h1) = Self::child_center(&root4, o1);
+            let m = self.push_internal(c1, h1);
+            self.children[0][o1 as usize] = m;
+            self.nodes[0].meta[3] += 1;
+            mid_idx.push(m);
+        }
+        for (k, &o1) in mids.iter().enumerate() {
+            let mid = mid_idx[k];
+            let mid_skip = mid_idx.get(k + 1).copied().unwrap_or(OCT_END);
+            let subs: Vec<(u32, &OctreeBuild)> = (0..8u32)
+                .filter_map(|o2| subtrees[(o1 * 8 + o2) as usize].as_ref().map(|s| (o2, s)))
+                .collect();
+            let mut offset = self.nodes.len() as u32;
+            let offsets: Vec<u32> = subs
+                .iter()
+                .map(|(_, sub)| {
+                    let o = offset;
+                    offset += sub.nodes.len() as u32;
+                    o
+                })
+                .collect();
+            for (j, (o2, sub)) in subs.iter().enumerate() {
+                let off = offsets[j];
+                let outer = offsets.get(j + 1).copied().unwrap_or(mid_skip);
+                let shift = |v: u32| if v == OCT_END { OCT_END } else { v + off };
+                self.nodes.extend(sub.nodes.iter().map(|nd| {
+                    let mut nd = *nd;
+                    nd.meta[1] = shift(nd.meta[1]);
+                    nd.meta[2] = if nd.meta[2] == OCT_END { outer } else { nd.meta[2] + off };
+                    nd
+                }));
+                self.children.extend(sub.children.iter().map(|ch| ch.map(shift)));
+                self.children[mid as usize][*o2 as usize] = off;
+                self.nodes[mid as usize].meta[3] += 1;
+            }
+            let first = offsets[0];
+            self.nodes[mid as usize].meta[1] = first;
+            self.nodes[mid as usize].meta[2] = mid_skip;
+            let (mut m, mut com) = (0.0f32, [0.0f32; 3]);
+            for &off in &offsets {
+                let cm = self.nodes[off as usize].com_mass;
+                m += cm[3];
+                for a in 0..3 {
+                    com[a] += cm[a] * cm[3];
+                }
+            }
+            if m > 0.0 {
+                com = com.map(|c| c / m);
+            }
+            self.nodes[mid as usize].com_mass = [com[0], com[1], com[2], m];
+        }
+        self.nodes[0].meta[1] = mid_idx.first().copied().unwrap_or(OCT_END);
+        self.nodes[0].meta[2] = OCT_END;
+        let (mut m, mut com) = (0.0f32, [0.0f32; 3]);
+        for &mid in &mid_idx {
+            let cm = self.nodes[mid as usize].com_mass;
+            m += cm[3];
+            for a in 0..3 {
+                com[a] += cm[a] * cm[3];
+            }
+        }
+        if m > 0.0 {
+            com = com.map(|c| c / m);
+        }
+        self.nodes[0].com_mass = [com[0], com[1], com[2], m];
+        true
+    }
+
+    fn rebuild_sequential(&mut self, positions: &[f32], mass: &[f32], n_bodies: u32, max_nodes: u32) -> u32 {
         self.nodes.clear();
         self.children.clear();
         if n_bodies == 0 || positions.len() < (n_bodies as usize) * 4 || max_nodes == 0 {
@@ -1197,4 +1402,52 @@ mod octree_tests {
             "Barnes-Hut walk (theta=0) must equal brute force; max rel diff = {max_rel}"
         );
     }
+
+    /// 3-D clustered seed: four blobs so the depth-2 buckets are uneven.
+    fn positions_vec4_3d(n: usize) -> Vec<f32> {
+        let mut p = Vec::with_capacity(n * 4);
+        let mut x = 0x2545_f491_u32;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32) - 0.5
+        };
+        for i in 0..n {
+            let c = [(i % 4) as f32 * 40.0, ((i / 4) % 2) as f32 * 25.0, 0.0];
+            p.extend_from_slice(&[c[0] + rnd() * 30.0, c[1] + rnd() * 30.0, c[2] + rnd() * 30.0, 0.0]);
+        }
+        p
+    }
+
+    #[test]
+    fn parallel_build_walk_theta0_matches_brute_force() {
+        let n = (PARALLEL_BUILD_MIN_BODIES as usize) + 904;
+        let pos4 = positions_vec4_3d(n);
+        let mass: Vec<f32> = (0..n).map(|i| (i % 5) as f32 + 1.0).collect();
+        let scaling = 2.0f32;
+
+        let mut build = OctreeBuild::default();
+        assert!(
+            build.rebuild_parallel(&pos4, &mass, n as u32, (2 * n as u32) + 8),
+            "parallel build must fit the engine's octree capacity"
+        );
+        let leaves = build.nodes.iter().filter(|nd| nd.meta[0] != OCT_BODY_INTERNAL).count();
+        assert_eq!(leaves, n, "every body must be exactly one leaf");
+        let root_mass = build.nodes[0].com_mass[3];
+        let want_mass: f32 = mass.iter().sum();
+        assert!((root_mass - want_mass).abs() / want_mass < 1e-4, "root mass {root_mass} vs {want_mass}");
+
+        let mut max_rel = 0.0f32;
+        for i in (0..n).step_by(97) {
+            let pi = [pos4[i * 4], pos4[i * 4 + 1], pos4[i * 4 + 2]];
+            let bh = walk_repulsion(&build.nodes, pi, i as u32, mass[i], scaling, 0.0);
+            let bf = brute_repulsion(&pos4, &mass, i, scaling);
+            for k in 0..3 {
+                max_rel = max_rel.max((bh[k] - bf[k]).abs() / bf[k].abs().max(1.0));
+            }
+        }
+        assert!(max_rel < 1e-3, "parallel tree walk (theta=0) must equal brute force; max rel diff = {max_rel}");
+    }
 }
+
