@@ -696,8 +696,15 @@ pub async fn run_sim_loop(state: Arc<SimState>, _tick_hz: f32) {
             continue;
         }
 
+        // Step back to back for most of the tick and broadcast only the last
+        // result: a step costs a few ms, so one step per tick left the GPU idle.
+        let budget = period.mul_f32(0.8);
         let (output, active) = tokio::task::spawn_blocking(move || {
-            let out = active.engine.step(&mut active.ctx);
+            let started = std::time::Instant::now();
+            let mut out = active.engine.step(&mut active.ctx);
+            while started.elapsed() < budget && !active.engine.is_halted() {
+                out = active.engine.step(&mut active.ctx);
+            }
             (out, active)
         })
         .await
@@ -729,22 +736,19 @@ pub async fn run_sim_loop(state: Arc<SimState>, _tick_hz: f32) {
         }
         *state.active.lock().await = Some(active);
 
-        // Commit + broadcast.
-        {
-            let mut p = state.positions.write().await;
-            *p = new_positions.clone();
-        }
+        // Commit + broadcast: encode the wire bytes first, then move the
+        // positions into state instead of cloning them.
+        let bytes = bytemuck::cast_slice::<f32, u8>(&new_positions).to_vec();
+        let n_nodes = (new_positions.len() / 3) as u32;
+        *state.positions.write().await = new_positions;
         let frame = {
             let mut f = state.frame.write().await;
             *f += 1;
             *f
         };
-        let bytes = bytemuck::cast_slice::<f32, u8>(&new_positions).to_vec();
         let delta = PositionDelta {
             frame,
-            // Derive from the stepped output so the count always matches the
-            // positions, even right after a LoadGraph swap (no graph lock here).
-            n_nodes: (new_positions.len() / 3) as u32,
+            n_nodes,
             positions: bytes,
             graph_revision: active_revision,
             selection_generation,
