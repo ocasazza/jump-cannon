@@ -2,8 +2,9 @@
 //!
 //! Wraps any [`JsonTransport`] and intercepts `get()` calls:
 //! - cache hit (fresh) → return cached bytes (zero network)
-//! - cache hit (stale) → send conditional GET (If-None-Match), 304 = reuse
-//! - cache miss → fetch, store, return
+//! - expired entry from a previous process, first read only → return it
+//!   stale; the host revalidates in the background
+//! - cache miss or expired → fetch, store, return
 //!
 //! Cache entries are keyed by canonical URL (sorted query params). The disk
 //! store survives process restarts. A content hash guards against corruption.
@@ -19,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime};
 
@@ -67,6 +69,11 @@ pub struct ByteCache {
     ttl: Duration,
     /// In-memory index: URL → (entry, body bytes).
     index: RwLock<HashMap<String, (CacheEntry, Vec<u8>)>>,
+    /// Entries fetched before this instant came from a previous process.
+    opened_at: u64,
+    /// Open until the first read finishes; expired entries from a previous
+    /// process are servable only while it is open.
+    boot_window: AtomicBool,
 }
 
 impl ByteCache {
@@ -92,13 +99,11 @@ impl ByteCache {
         };
         let mut index = HashMap::new();
         let now = now_secs();
+        let mut stale = 0usize;
         for entry in &manifest.entries {
-            // Skip stale entries on load (GC at startup, not during operation).
-            if entry.fetched_at + ttl.as_secs() < now {
-                let body_path = body_path(&namespace_dir, entry);
-                let _ = std::fs::remove_file(&body_path);
-                continue;
-            }
+            // Expired entries stay until the first post-boot read refreshes
+            // or prunes them; the boot read may serve them stale.
+            stale += usize::from(entry.fetched_at + ttl.as_secs() <= now);
             let body_path = body_path(&namespace_dir, entry);
             match std::fs::read(&body_path) {
                 Ok(body) if body.len() as u64 == entry.body_len => {
@@ -117,12 +122,15 @@ impl ByteCache {
         tracing::info!(
             dir = %namespace_dir.display(),
             entries = index.len(),
+            stale,
             "opened HTTP response cache"
         );
         Ok(Self {
             namespace_dir,
             ttl,
             index: RwLock::new(index),
+            opened_at: now,
+            boot_window: AtomicBool::new(true),
         })
     }
 
@@ -136,6 +144,38 @@ impl ByteCache {
             return None;
         }
         Some((body.clone(), entry.etag.clone(), entry.last_modified.clone()))
+    }
+
+    /// Expired body written by a previous process, available only until the
+    /// first read finishes.
+    pub fn get_stale(&self, url: &str) -> Option<Vec<u8>> {
+        if !self.boot_window.load(Ordering::Acquire) {
+            return None;
+        }
+        let index = self.index.read().unwrap();
+        let (entry, body) = index.get(url)?;
+        (entry.fetched_at < self.opened_at).then(|| body.clone())
+    }
+
+    /// Close the boot window after the first read; after each later complete
+    /// read, drop entries it did not refresh.
+    pub fn finish_read(&self, complete: bool) {
+        if self.boot_window.swap(false, Ordering::AcqRel) || !complete {
+            return;
+        }
+        let now = now_secs();
+        let mut index = self.index.write().unwrap();
+        let before = index.len();
+        index.retain(|_, (entry, _)| {
+            let fresh = now.saturating_sub(entry.fetched_at) < self.ttl.as_secs();
+            if !fresh {
+                let _ = std::fs::remove_file(body_path(&self.namespace_dir, entry));
+            }
+            fresh
+        });
+        if index.len() < before {
+            let _ = Self::write_manifest(&self.namespace_dir, &index);
+        }
     }
 
     /// Store a URL → body mapping, optionally with ETag and Last-Modified
@@ -234,11 +274,20 @@ impl ByteCache {
 pub struct CachingJsonTransport {
     inner: Box<dyn JsonTransport>,
     cache: ByteCache,
+    /// Set by `get` when the read in progress returned a stale body.
+    reading_stale: AtomicBool,
+    /// Whether the last finished read returned any stale body.
+    last_read_stale: AtomicBool,
 }
 
 impl CachingJsonTransport {
     pub fn new(inner: Box<dyn JsonTransport>, cache: ByteCache) -> Self {
-        Self { inner, cache }
+        Self {
+            inner,
+            cache,
+            reading_stale: AtomicBool::new(false),
+            last_read_stale: AtomicBool::new(false),
+        }
     }
 }
 
@@ -248,6 +297,11 @@ impl JsonTransport for CachingJsonTransport {
             // 1. Check cache.
             if let Some((body, _etag, _last_modified)) = self.cache.get(url) {
                 tracing::debug!(%url, len = body.len(), "cache hit");
+                return Ok(body);
+            }
+            if let Some(body) = self.cache.get_stale(url) {
+                tracing::debug!(%url, len = body.len(), "stale cache hit");
+                self.reading_stale.store(true, Ordering::Release);
                 return Ok(body);
             }
 
@@ -265,6 +319,16 @@ impl JsonTransport for CachingJsonTransport {
 
             Ok(body)
         })
+    }
+
+    fn finish_read(&self, complete: bool) {
+        let stale = self.reading_stale.swap(false, Ordering::AcqRel);
+        self.last_read_stale.store(stale, Ordering::Release);
+        self.cache.finish_read(complete);
+    }
+
+    fn served_stale(&self) -> bool {
+        self.last_read_stale.load(Ordering::Acquire)
     }
 }
 
@@ -644,5 +708,33 @@ mod tests {
         // Second fetch: cache expired, delegates — but the SpyTransport only has one entry
         // so this will actually panic (assert_eq fails). That's fine — it proves the
         // cache didn't serve a stale value.
+    }
+
+    #[test]
+    fn transport_serves_previous_process_stale_once_then_refetches() {
+        let dir = TempDir::new().unwrap();
+        let ns = dir.path().join("boot");
+        let ttl = Duration::from_secs(1);
+        {
+            let previous = ByteCache::open(ns.clone(), ttl).unwrap();
+            previous.put("http://api/a", b"old", None, None).unwrap();
+            previous.put("http://api/gone", b"old", None, None).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(2100));
+
+        let spy = SpyTransport::new(vec![("http://api/a".into(), b"new".to_vec())]);
+        let transport = CachingJsonTransport::new(Box::new(spy), ByteCache::open(ns.clone(), ttl).unwrap());
+        assert_eq!(block(transport.get("http://api/a")).unwrap(), b"old");
+        transport.finish_read(true);
+        assert!(transport.served_stale());
+
+        assert_eq!(block(transport.get("http://api/a")).unwrap(), b"new");
+        transport.finish_read(true);
+        assert!(!transport.served_stale());
+        let bodies = std::fs::read_dir(&ns)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "body"))
+            .count();
+        assert_eq!(bodies, 1, "the unrefreshed expired entry is pruned");
     }
 }

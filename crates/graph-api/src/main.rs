@@ -176,6 +176,8 @@ struct Args {
     /// Root directory for the httpjson response-body byte cache. When
     /// set, every httpjson source caches fetched pages here, keyed by URL.
     /// Survives process restarts; TTL is driven by the source's poll interval.
+    /// Expired pages from a previous run serve the first import; one
+    /// background re-import then refreshes them.
     #[arg(long, env = "JUMP_CANNON_IMPORTER_CACHE_DIR")]
     importer_cache_dir: Option<PathBuf>,
     /// Versioned TOML importer package. Required by --source=pest (a Pest
@@ -529,6 +531,7 @@ async fn main() -> anyhow::Result<()> {    let _ = dotenvy::dotenv();
             ));
         }
     };
+    let boot_stale = importer.served_stale();
 
     if let Some(dir) = &args.assets_dir {
         tracing::info!(assets_dir = %dir.display(), "dev mode: serving assets from disk");
@@ -596,6 +599,9 @@ async fn main() -> anyhow::Result<()> {    let _ = dotenvy::dotenv();
             "compute broker disabled (--compute-url / JUMP_CANNON_COMPUTE_URL unset or empty); \
              /graph/layout/stream will return 503"
         );
+    }
+    if boot_stale {
+        graph_api::spawn_revalidation(&state);
     }
 
     // Live reload follows the active importer's watch plan (filesystem,

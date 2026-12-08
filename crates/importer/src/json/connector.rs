@@ -54,6 +54,15 @@ const ERROR_BODY_EXCERPT_BYTES: usize = 256;
 /// stream.
 pub trait JsonTransport: Send + Sync {
     fn get<'a>(&'a self, url: &'a str) -> ImportFuture<'a, Result<Vec<u8>, ImportError>>;
+
+    /// Called once after every connector read; `complete` is false when the
+    /// read failed part-way.
+    fn finish_read(&self, _complete: bool) {}
+
+    /// True when the last finished read returned expired cached bodies.
+    fn served_stale(&self) -> bool {
+        false
+    }
 }
 
 /// Production [`JsonTransport`]: one `reqwest::Client` shared across every
@@ -857,15 +866,24 @@ impl SourceConnector for HttpJsonConnector {
         progress: &'a dyn ImportProgress,
     ) -> ImportFuture<'a, Result<Vec<SourceRecord>, ImportError>> {
         Box::pin(async move {
-            let mut records = Vec::new();
-            if let Some(preflight) = &self.config().preflight {
-                self.run_preflight(preflight).await?;
+            let result = async {
+                let mut records = Vec::new();
+                if let Some(preflight) = &self.config().preflight {
+                    self.run_preflight(preflight).await?;
+                }
+                for collection in &self.config().collections {
+                    self.run_collection(collection, &mut records, progress).await?;
+                }
+                Ok(records)
             }
-            for collection in &self.config().collections {
-                self.run_collection(collection, &mut records, progress).await?;
-            }
-            Ok(records)
+            .await;
+            self.transport.finish_read(result.is_ok());
+            result
         })
+    }
+
+    fn served_stale(&self) -> bool {
+        self.transport.served_stale()
     }
 
     fn write<'a>(

@@ -1146,6 +1146,12 @@ pub trait Importer: Send + Sync {
     fn read_body(&self, _path: &str) -> Option<String> {
         None
     }
+
+    /// True when the last import answered from expired cached source data.
+    /// The host keeps that snapshot and schedules one revalidating import.
+    fn served_stale(&self) -> bool {
+        false
+    }
 }
 
 /// Compatibility bridge: every existing synchronous [`Loader`] is also an
@@ -1259,6 +1265,10 @@ impl Importer for HostedImporter {
         self.importer.read_body(path)
     }
 
+    fn served_stale(&self) -> bool {
+        self.importer.served_stale()
+    }
+
     fn import<'a>(
         &'a self,
         progress: &'a dyn ImportProgress,
@@ -1370,6 +1380,12 @@ pub trait SourceConnector: Send + Sync {
         &'a self,
         progress: &'a dyn ImportProgress,
     ) -> ImportFuture<'a, Result<Vec<SourceRecord>, ImportError>>;
+
+    /// True when the last [`SourceConnector::read`] used expired cached
+    /// bodies instead of the live source.
+    fn served_stale(&self) -> bool {
+        false
+    }
 
     fn write<'a>(
         &'a self,
@@ -1546,6 +1562,10 @@ impl ImportPipeline {
 impl Importer for ImportPipeline {
     fn descriptor(&self) -> ImporterDescriptor {
         self.descriptor.clone()
+    }
+
+    fn served_stale(&self) -> bool {
+        self.connector.served_stale()
     }
 
     /// Import with the unchanged gate: records whose content hash matches
