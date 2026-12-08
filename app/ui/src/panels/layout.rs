@@ -1305,17 +1305,26 @@ impl Default for RemoteFa2Settings {
     }
 }
 
-/// Pure repack: tight xyz f32 (12-byte stride) → 16-byte vec4 stride
-/// that the WGSL `array<vec3<f32>>` storage buffer expects. Returns
-/// `n * 4` floats where each quad is `[x, y, z, 0.0]`.
-pub(crate) fn repack_12_to_16(positions: &[f32]) -> Vec<f32> {
-    let n = positions.len() / 3;
-    let mut padded = Vec::with_capacity(n * 4);
-    for i in 0..n {
-        let b = i * 3;
-        padded.extend_from_slice(&[positions[b], positions[b + 1], positions[b + 2], 0.0]);
+/// Writes only the contiguous span of vec4 positions that differ from the
+/// last upload; a settled layout re-uploads nothing.
+fn upload_changed(queue: &wgpu::Queue, buf: &wgpu::Buffer, uploaded: &mut Vec<f32>, next: Vec<f32>) {
+    if uploaded.len() != next.len() {
+        queue.write_buffer(buf, 0, bytemuck::cast_slice(&next));
+        *uploaded = next;
+        return;
     }
-    padded
+    let nodes = next.len() / 4;
+    let differs = |i: usize| next[i * 4..i * 4 + 4] != uploaded[i * 4..i * 4 + 4];
+    let Some(first) = (0..nodes).find(|&i| differs(i)) else {
+        return;
+    };
+    let last = (first..nodes).rev().find(|&i| differs(i)).unwrap_or(first);
+    queue.write_buffer(
+        buf,
+        (first * 16) as u64,
+        bytemuck::cast_slice(&next[first * 4..(last + 1) * 4]),
+    );
+    *uploaded = next;
 }
 
 /// Shared latch — the WS consumer task drops the latest raw frame here
@@ -1373,23 +1382,39 @@ fn frame_matches_active_graph(graph_revision: u64, selection_generation: u64) ->
 
 /// Wire format (matches graph-api's ws_handler):
 /// `[u64 graph_revision][u64 selection_generation][u64 frame][u32 n][xyz]`
+/// Layout-stream body format id written by graph-api: u16 xyz quantized to
+/// the frame's bounding box.
+const LAYOUT_FRAME_FORMAT_Q16: u32 = 2;
+
+/// Decodes a layout-stream frame straight into vec4 stride (x, y, z, 0) — the
+/// GPU positions buffer layout. Returns (revision, generation, frame, n, xyzw).
 fn parse_frame(bytes: &[u8]) -> Option<(u64, u64, u64, u32, Vec<f32>)> {
-    if bytes.len() < 28 {
+    if bytes.len() < 56 {
         return None;
     }
-    let graph_revision = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
-    let selection_generation = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-    let frame = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+    let f32_at = |o: usize| f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+    let graph_revision = u64_at(0);
+    let selection_generation = u64_at(8);
+    let frame = u64_at(16);
     let n = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
-    let body = &bytes[28..];
-    if body.len() != (n as usize) * 12 {
+    if u32::from_le_bytes(bytes[28..32].try_into().ok()?) != LAYOUT_FRAME_FORMAT_Q16 {
+        tracing::warn!("[layout] unknown layout frame format; reload the page");
         return None;
     }
-    // Copy via from_le_bytes — `body` comes from a Vec<u8>, alignment isn't
-    // guaranteed for a bytemuck cast.
-    let mut out = Vec::with_capacity((n as usize) * 3);
-    for chunk in body.chunks_exact(4) {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    let min = [f32_at(32), f32_at(36), f32_at(40)];
+    let step = [f32_at(44), f32_at(48), f32_at(52)];
+    let body = &bytes[56..];
+    if body.len() != (n as usize) * 6 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((n as usize) * 4);
+    for node in body.chunks_exact(6) {
+        for a in 0..3 {
+            let q = u16::from_le_bytes([node[a * 2], node[a * 2 + 1]]);
+            out.push(min[a] + f32::from(q) * step[a]);
+        }
+        out.push(0.0);
     }
     Some((graph_revision, selection_generation, frame, n, out))
 }
@@ -1449,6 +1474,8 @@ struct RemoteFa2Layout {
     spawned_url: Option<String>,
     /// Frame number from the last consumed WebSocket frame (0 = none yet).
     last_frame: u64,
+    /// Positions last written to the GPU buffer (vec4 stride).
+    uploaded: Vec<f32>,
 }
 
 impl RemoteFa2Layout {
@@ -1459,6 +1486,7 @@ impl RemoteFa2Layout {
             n_nodes: 0,
             spawned_url: None,
             last_frame: 0,
+            uploaded: Vec::new(),
         }
     }
 
@@ -1538,7 +1566,7 @@ impl PhysicsLayout for RemoteFa2Layout {
             Err(_) => return,
         };
         let Some(bytes) = raw else { return };
-        let Some((graph_revision, selection_generation, frame, n, positions_tight)) =
+        let Some((graph_revision, selection_generation, frame, n, positions)) =
             parse_frame(&bytes)
         else {
             return;
@@ -1549,8 +1577,7 @@ impl PhysicsLayout for RemoteFa2Layout {
         // Frames whose n mismatches the local topology are dropped — guards
         // against a worker that hasn't picked up the same graph load yet.
         if n == self.n_nodes && self.n_nodes > 0 {
-            let padded = repack_12_to_16(&positions_tight);
-            queue.write_buffer(positions_buf, 0, bytemuck::cast_slice(&padded));
+            upload_changed(queue, positions_buf, &mut self.uploaded, positions);
             self.last_frame = frame;
         }
     }
@@ -1576,6 +1603,8 @@ struct RemoteGeometricLayout {
     n_nodes: u32,
     spawned_url: Option<String>,
     last_frame: u64,
+    /// Positions last written to the GPU buffer (vec4 stride).
+    uploaded: Vec<f32>,
 }
 
 impl RemoteGeometricLayout {
@@ -1586,6 +1615,7 @@ impl RemoteGeometricLayout {
             n_nodes: 0,
             spawned_url: None,
             last_frame: 0,
+            uploaded: Vec::new(),
         }
     }
 
@@ -1662,7 +1692,7 @@ impl PhysicsLayout for RemoteGeometricLayout {
             Err(_) => return,
         };
         let Some(bytes) = raw else { return };
-        let Some((graph_revision, selection_generation, frame, n, positions_tight)) =
+        let Some((graph_revision, selection_generation, frame, n, positions)) =
             parse_frame(&bytes)
         else {
             return;
@@ -1671,8 +1701,7 @@ impl PhysicsLayout for RemoteGeometricLayout {
             return;
         }
         if n == self.n_nodes && self.n_nodes > 0 {
-            let padded = repack_12_to_16(&positions_tight);
-            queue.write_buffer(positions_buf, 0, bytemuck::cast_slice(&padded));
+            upload_changed(queue, positions_buf, &mut self.uploaded, positions);
             self.last_frame = frame;
         }
     }
@@ -3466,6 +3495,7 @@ mod session_tests {
 mod frame_tests {
     use super::{
         frame_matches_expected, parse_frame, positions_le_bytes, remote_solver_status,
+        LAYOUT_FRAME_FORMAT_Q16,
         validate_placement_response, ComputeHealth, InitialPlacementResp, RemoteLease,
     };
 
@@ -3496,21 +3526,30 @@ mod frame_tests {
         bytes.extend_from_slice(&17_u64.to_le_bytes());
         bytes.extend_from_slice(&9_u64.to_le_bytes());
         bytes.extend_from_slice(&4_u64.to_le_bytes());
-        bytes.extend_from_slice(&1_u32.to_le_bytes());
-        for value in [1.0_f32, -2.0, 3.5] {
-            bytes.extend_from_slice(&value.to_le_bytes());
+        bytes.extend_from_slice(&2_u32.to_le_bytes());
+        bytes.extend_from_slice(&LAYOUT_FRAME_FORMAT_Q16.to_le_bytes());
+        for v in [-2.0_f32, 0.0, 1.0, 0.5, 1.0, 0.25] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        for q in [0_u16, 0, 0, 2, 3, 4] {
+            bytes.extend_from_slice(&q.to_le_bytes());
         }
         let (revision, generation, frame, n, positions) = parse_frame(&bytes).expect("valid frame");
-        assert_eq!((revision, generation, frame, n), (17, 9, 4, 1));
-        assert_eq!(positions, vec![1.0, -2.0, 3.5]);
+        assert_eq!((revision, generation, frame, n), (17, 9, 4, 2));
+        assert_eq!(positions, vec![-2.0, 0.0, 1.0, 0.0, -1.0, 3.0, 2.0, 0.0]);
     }
 
     #[test]
     fn remote_frame_rejects_legacy_and_truncated_headers() {
         assert!(parse_frame(&[0; 12]).is_none());
-        let mut bytes = vec![0; 28];
-        bytes[24..28].copy_from_slice(&1_u32.to_le_bytes());
-        assert!(parse_frame(&bytes).is_none());
+        // Legacy raw-f32 frame: 28-byte header + 12 bytes for one node.
+        let mut legacy = vec![0; 40];
+        legacy[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(parse_frame(&legacy).is_none());
+        let mut short = vec![0; 56];
+        short[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        short[28..32].copy_from_slice(&LAYOUT_FRAME_FORMAT_Q16.to_le_bytes());
+        assert!(parse_frame(&short).is_none());
     }
 
     #[test]
@@ -4319,40 +4358,6 @@ fn geometric_ui() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn repack_empty() {
-        assert_eq!(repack_12_to_16(&[]), &[] as &[f32]);
-    }
-
-    #[test]
-    fn repack_single_node() {
-        let tight = [1.0_f32, 2.0, 3.0];
-        let padded = repack_12_to_16(&tight);
-        assert_eq!(padded, [1.0, 2.0, 3.0, 0.0]);
-    }
-
-    #[test]
-    fn repack_two_nodes() {
-        let tight = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
-        let padded = repack_12_to_16(&tight);
-        assert_eq!(padded, [0.1, 0.2, 0.3, 0.0, 0.4, 0.5, 0.6, 0.0]);
-        assert_eq!(padded.len(), 8); // 2 nodes * 4
-    }
-
-    #[test]
-    fn repack_preserves_sign() {
-        let tight: Vec<f32> = (0..300).map(|i| (i as f32 - 150.0) * 0.1).collect();
-        let padded = repack_12_to_16(&tight);
-        for i in 0..100 {
-            let b3 = i * 3;
-            let b4 = i * 4;
-            assert!((padded[b4] - tight[b3]).abs() < 1e-6);
-            assert!((padded[b4 + 1] - tight[b3 + 1]).abs() < 1e-6);
-            assert!((padded[b4 + 2] - tight[b3 + 2]).abs() < 1e-6);
-            assert!(padded[b4 + 3].abs() < 1e-6);
-        }
-    }
 
     #[test]
     fn auto_pause_below_threshold() {
