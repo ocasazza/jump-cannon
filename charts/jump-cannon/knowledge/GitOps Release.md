@@ -45,7 +45,7 @@ declaring the pipeline dead; a green Hydra build plus a missing GAR tag is
 the only real publish failure.
 
 Manual bypass when Hydra genuinely cannot push: build the image via the
-remote builder (`ssh://root@pdx-nxst-001.schrodinger.com` is in
+remote builder (`ssh://root@pdx-nxst-003.schrodinger.com` is in
 `/etc/nix/machines` and reachable off-NetBird), stream the closure down,
 and `crane push` the tarball to GAR `latest`.
 
